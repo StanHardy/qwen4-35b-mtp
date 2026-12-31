@@ -1,3 +1,6 @@
+import contextlib
+import io
+import json
 import os
 import subprocess
 import sys
@@ -150,8 +153,50 @@ class StreamAndCliTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("is a directory", r.stderr)
 
+    def test_cli_json_outputs_only_rows_and_writes_out(self):
+        tree = fake_tree(Path(self.tmp.name), "tree")
+        (tree / "src").mkdir()
+        (tree / "src" / "x.cpp").write_text("int x;\n", encoding="utf-8")
+        stop = [b'data: {"content": "a"}\n',
+                b'data: {"stop": true, "tokens_predicted": 2, "timings": {"prompt_n": 4, '
+                b'"predicted_n": 2, "prompt_per_second": 100.0, "predicted_per_second": 50.0, '
+                b'"draft_n": 2, "draft_n_accepted": 1}}\n']
+
+        def fake_call(url, body=None, timeout=None):
+            if url.endswith("/props"):
+                return io.BytesIO(json.dumps({"build_info": "build json",
+                    "default_generation_settings": {"n_ctx": 4096}}).encode())
+            if url.endswith("/tokenize"):
+                return io.BytesIO(json.dumps({"tokens": [1, 2, 3, 4]}).encode())
+            return FakeResponse(stop)
+
+        out_file = Path(self.tmp.name) / "rows.jsonl"
+        out = io.StringIO()
+        argv = ["depth.py", "4", "--corpus", str(tree), "--label", "lab",
+                "--out", str(out_file), "--json"]
+        with mock.patch.object(depth, "call", side_effect=fake_call), \
+             mock.patch.object(depth, "git_rev", return_value="rev1"), \
+             mock.patch.object(sys, "argv", argv), \
+             contextlib.redirect_stdout(out):
+            depth.main()
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        row = json.loads(lines[0])
+        for key in ("depth", "time", "url", "build", "n_ctx", "corpus", "corpus_rev", "label"):
+            self.assertIn(key, row)
+        self.assertEqual(row["depth"], 4)
+        self.assertEqual(row["build"], "build json")
+        self.assertEqual(row["n_ctx"], 4096)
+        self.assertEqual(row["corpus"], str(tree.resolve()))
+        self.assertEqual(row["corpus_rev"], "rev1")
+        self.assertEqual(row["label"], "lab")
+        self.assertEqual(row["prompt_n"], 4)
+        file_lines = out_file.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(file_lines), 1)
+        self.assertEqual(json.loads(file_lines[0]), row)
+
     def test_cli_help_documents_options(self):
         r = self.cli("--help")
         self.assertEqual(r.returncode, 0)
-        for flag in ("--corpus", "--out", "--label"):
+        for flag in ("--corpus", "--out", "--label", "--json"):
             self.assertIn(flag, r.stdout)

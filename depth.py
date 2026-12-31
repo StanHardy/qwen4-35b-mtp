@@ -21,12 +21,14 @@ and a cache hit would fake the prefill. Run it against `./rtx-3060/serve.sh
 Usage:
     python3 depth.py 131072                                # http://127.0.0.1:8080
     python3 depth.py 1024 32768 131072 --out depth.jsonl --label mtp
+    python3 depth.py 1024 32768 --json
     python3 depth.py http://127.0.0.1:8090 262144 --corpus ~/src/llama.cpp
 
 Options:
     --corpus PATH   the llama.cpp source tree to tokenize (see above)
     --out FILE      append one JSON line per depth to FILE
     --label NAME    label stored in each JSON line
+    --json          print one JSON object per depth on stdout, no human progress lines
 """
 import glob
 import json
@@ -167,12 +169,15 @@ def took(s):
 def main():
     args, url, depths = sys.argv[1:], "http://127.0.0.1:8080", []
     opts = {"--corpus": None, "--out": None, "--label": None}
+    as_json = False
     while args:
         a = args.pop(0)
         if a in ("-h", "--help"):
             print(__doc__.strip())
             return
-        if a in opts:
+        if a == "--json":
+            as_json = True
+        elif a in opts:
             if not args:
                 sys.exit(f"depth.py: {a} needs a value")
             opts[a] = args.pop(0)
@@ -207,32 +212,39 @@ def main():
     root = find_corpus(corpus)
     rev = git_rev(root)
 
-    print(f"server  {url}, llama.cpp {build}" + (f", window {n_ctx:,}" if n_ctx else ""))
+    nl = "" if as_json else "\n"
+    if not as_json:
+        print(f"server  {url}, llama.cpp {build}" + (f", window {n_ctx:,}" if n_ctx else ""))
     toks = corpus_tokens(url, root, deepest)
-    print(f"prompt  llama.cpp source from {root}" + (f" ({rev})" if rev else "") + f", {len(toks):,} tokens read")
+    if not as_json:
+        print(f"prompt  llama.cpp source from {root}" + (f" ({rev})" if rev else "") + f", {len(toks):,} tokens read")
     try:
         for d in depths:
-            print(f"depth {d:<11,}", end="", flush=True)
+            if not as_json:
+                print(f"depth {d:<11,}", end="", flush=True)
             try:
                 r = run(url, d, toks)
             except urllib.error.HTTPError as e:
-                sys.exit(f"\ndepth.py: the server answered {e.code}: {e.read().decode(errors='ignore')[:300]}")
+                sys.exit(f"{nl}depth.py: the server answered {e.code}: {e.read().decode(errors='ignore')[:300]}")
             except (StreamError, urllib.error.URLError, OSError) as e:
-                sys.exit(f"\ndepth.py: {e}")
-            acc = (f", drafts accepted {r['draft_n_accepted']}/{r['draft_n']} ({r['draft_n_accepted'] / r['draft_n']:.0%})"
-                   if r["draft_n"] else ", no drafts (MTP off)")
-            clock = f" (client {r['decode_tok_s_client']})" if r["decode_tok_s_client"] else ""
-            short = f", only {r['n_out']} tokens out: the window filled up" if r["n_out"] < N_OUT else ""
-            print(f"first token {took(r['ttft_s'])}, prefill {r['prefill_tok_s']} tok/s, "
-                  f"decode {r['decode_tok_s']} tok/s{clock}{acc}{short}", flush=True)
+                sys.exit(f"{nl}depth.py: {e}")
+            row = dict(r, time=time.strftime("%Y-%m-%d %H:%M:%S %Z"), url=url, build=build, n_ctx=n_ctx,
+                       corpus=root, corpus_rev=rev, label=label)
+            if as_json:
+                print(json.dumps(row), flush=True)
+            else:
+                acc = (f", drafts accepted {r['draft_n_accepted']}/{r['draft_n']} ({r['draft_n_accepted'] / r['draft_n']:.0%})"
+                       if r["draft_n"] else ", no drafts (MTP off)")
+                clock = f" (client {r['decode_tok_s_client']})" if r["decode_tok_s_client"] else ""
+                short = f", only {r['n_out']} tokens out: the window filled up" if r["n_out"] < N_OUT else ""
+                print(f"first token {took(r['ttft_s'])}, prefill {r['prefill_tok_s']} tok/s, "
+                      f"decode {r['decode_tok_s']} tok/s{clock}{acc}{short}", flush=True)
             if out:
-                row = dict(r, time=time.strftime("%Y-%m-%d %H:%M:%S %Z"), url=url, build=build, n_ctx=n_ctx,
-                           corpus=root, corpus_rev=rev, label=label)
                 try:
                     with open(out, "a") as f:
                         f.write(json.dumps(row) + "\n")
                 except OSError as e:
-                    sys.exit(f"\ndepth.py: can't write {out}: {e}")
+                    sys.exit(f"{nl}depth.py: can't write {out}: {e}")
     except KeyboardInterrupt:
         sys.exit("\nstopped")
 

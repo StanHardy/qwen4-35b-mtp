@@ -1,4 +1,6 @@
+import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -18,17 +20,26 @@ class ProbeTest(unittest.TestCase):
         self.assertIn(text, str(cm.exception))
 
     def test_parse_args_defaults(self):
-        self.assertEqual(probe.parse_args([]), ("http://127.0.0.1:8080", 3))
+        o = probe.parse_args([])
+        self.assertEqual((o.url, o.runs, o.prompt, o.messages, o.json_output),
+                         ("http://127.0.0.1:8080", 3, None, None, False))
 
     def test_parse_args_url_and_runs(self):
-        self.assertEqual(probe.parse_args(["http://127.0.0.1:8090", "--runs", "5"]),
-                         ("http://127.0.0.1:8090", 5))
+        o = probe.parse_args(["http://127.0.0.1:8090", "--runs", "5", "--prompt", "hello", "--json"])
+        self.assertEqual((o.url, o.runs, o.prompt, o.json_output),
+                         ("http://127.0.0.1:8090", 5, "hello", True))
+        o = probe.parse_args(["--messages", "chat.json"])
+        self.assertEqual((o.messages, o.json_output), ("chat.json", False))
 
     def test_parse_args_rejects_bad_values(self):
         self.assert_usage_error(["--runs"], "--runs needs a number")
         for value in ("abc", "0", "-1"):
             self.assert_usage_error(["--runs", value], "--runs takes a whole number of at least 1")
         self.assert_usage_error(["--foo"], "unknown argument --foo")
+        self.assert_usage_error(["--prompt"], "--prompt needs text")
+        self.assert_usage_error(["--messages"], "--messages needs a file")
+        self.assert_usage_error(["--prompt", "hi", "--messages", "chat.json"],
+                                "use either --prompt or --messages")
 
     def test_is_local(self):
         for url in ("http://127.0.0.1:8080", "http://localhost:8080",
@@ -76,9 +87,88 @@ class ProbeTest(unittest.TestCase):
         with mock.patch.object(probe, "call", return_value={"timings": timings}):
             self.assertEqual(probe.request_timings("http://x", {}), timings)
 
+    def test_load_messages_list_and_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chat.json"
+            msgs = [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]
+            path.write_text(json.dumps(msgs), encoding="utf-8")
+            self.assertEqual(probe.load_messages(str(path)), msgs)
+            path.write_text(json.dumps({"messages": msgs}), encoding="utf-8")
+            self.assertEqual(probe.load_messages(str(path)), msgs)
+
+    def test_load_messages_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(SystemExit) as cm:
+                probe.load_messages(str(root / "missing.json"))
+            self.assertIn("can't read messages file", str(cm.exception))
+            bad = root / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(SystemExit) as cm:
+                probe.load_messages(str(bad))
+            self.assertIn("isn't valid JSON", str(cm.exception))
+            for content in ("[]", "{}", '{"messages": []}', '"not a list"'):
+                bad.write_text(content, encoding="utf-8")
+                with self.assertRaises(SystemExit) as cm:
+                    probe.load_messages(str(bad))
+                self.assertIn("needs a non-empty list", str(cm.exception))
+            for item in ([{"role": "user"}], [{"role": "user", "content": 5}],
+                         ["hello"], [{"content": "hi"}]):
+                bad.write_text(json.dumps(item), encoding="utf-8")
+                with self.assertRaises(SystemExit) as cm:
+                    probe.load_messages(str(bad))
+                self.assertIn("needs string 'role' and 'content'", str(cm.exception))
+
+    def test_json_output_prompt(self):
+        seen = []
+
+        def fake_call(url, body=None, timeout=900):
+            if url.endswith("/props"):
+                return {"build_info": "build test"}
+            seen.append(body)
+            if body["max_tokens"] == 32:
+                return {"timings": {"predicted_n": 32, "predicted_per_second": 1.0}}
+            speed = 50.0 if len(seen) == 2 else 70.0
+            return {"timings": {"predicted_n": 512, "predicted_per_second": speed,
+                                "draft_n": 4, "draft_n_accepted": 3}}
+
+        out = io.StringIO()
+        with mock.patch.object(probe, "call", side_effect=fake_call), \
+             mock.patch.object(probe, "gpu_name", return_value="RTX 3060"), \
+             mock.patch.object(sys, "argv", ["probe.py", "--runs", "2", "--prompt", "hello", "--json"]), \
+             contextlib.redirect_stdout(out):
+            probe.main()
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        data = json.loads(lines[0])
+        self.assertEqual(set(data), {"url", "build", "runs", "speeds", "median_tok_s", "mean_tok_s",
+                                     "draft_n", "draft_n_accepted", "acceptance", "gpu", "prompt_source"})
+        self.assertEqual(data["url"], "http://127.0.0.1:8080")
+        self.assertEqual(data["build"], "build test")
+        self.assertEqual(data["runs"], 2)
+        self.assertEqual(data["speeds"], [50.0, 70.0])
+        self.assertEqual(data["median_tok_s"], 60.0)
+        self.assertEqual(data["mean_tok_s"], 60.0)
+        self.assertEqual(data["draft_n"], 8)
+        self.assertEqual(data["draft_n_accepted"], 6)
+        self.assertAlmostEqual(data["acceptance"], 0.75)
+        self.assertEqual(data["gpu"], "RTX 3060")
+        self.assertEqual(data["prompt_source"], "prompt")
+        self.assertEqual(seen[-1]["messages"], [{"role": "user", "content": "hello"}])
+
+    def test_hyphen_value_is_not_help(self):
+        o = probe.parse_args(["--prompt", "-h"])
+        self.assertEqual(o.prompt, "-h")
+        self.assertFalse(o.help_requested)
+        o = probe.parse_args(["--messages", "--help"])
+        self.assertEqual(o.messages, "--help")
+        self.assertTrue(probe.parse_args(["--help"]).help_requested)
+
     def test_help_exits_zero(self):
         path = Path(probe.__file__).resolve()
         r = subprocess.run([sys.executable, str(path), "--help"],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0)
         self.assertIn("Usage:", r.stdout)
+        for flag in ("--prompt", "--messages", "--json"):
+            self.assertIn(flag, r.stdout)

@@ -9,12 +9,18 @@ The paired difference is the number worth sharing.
 Usage:
     python3 probe.py                              # http://127.0.0.1:8080, one warmup and 3 runs
     python3 probe.py http://127.0.0.1:8090 --runs 5
+    python3 probe.py --prompt "Explain what a hash table is." --json
+    python3 probe.py --messages chat.json --runs 5
 
 Arguments:
     URL             server address (default http://127.0.0.1:8080)
     --runs N        timed runs after one warmup (default 3)
+    --prompt TEXT   use TEXT as the user message instead of the built-in is_prime chat
+    --messages FILE JSON chat messages: a list or {"messages": [...]} (OpenAI format)
+    --json          print one JSON result object to stdout, no human progress lines
     -h, --help      show this help
 """
+from dataclasses import dataclass
 import ipaddress
 import json
 import os
@@ -39,9 +45,21 @@ def call(url, body=None, timeout=900):
         return json.loads(r.read())
 
 
+@dataclass
+class Options:
+    url: str
+    runs: int
+    prompt: object = None
+    messages: object = None
+    json_output: bool = False
+    help_requested: bool = False
+
+
 def parse_args(argv):
-    """Command line: optional URL, optional --runs N. Exits with a message on bad input."""
+    """Command line: URL, --runs N, --prompt TEXT, --messages FILE, --json. Exits on bad input."""
     url, runs, seen_url = DEFAULT_URL, DEFAULT_RUNS, False
+    prompt = messages = None
+    json_output = help_requested = False
     args = list(argv)
     while args:
         a = args.pop(0)
@@ -55,6 +73,18 @@ def parse_args(argv):
                 runs = 0
             if runs < 1:
                 sys.exit(f"probe.py: --runs takes a whole number of at least 1, not {value!r} (see --help)")
+        elif a == "--prompt":
+            if not args:
+                sys.exit("probe.py: --prompt needs text (see --help)")
+            prompt = args.pop(0)
+        elif a == "--messages":
+            if not args:
+                sys.exit("probe.py: --messages needs a file (see --help)")
+            messages = args.pop(0)
+        elif a == "--json":
+            json_output = True
+        elif a in ("-h", "--help"):
+            help_requested = True
         elif a.startswith("-"):
             sys.exit(f"probe.py: unknown argument {a} (see --help)")
         elif not a.startswith(("http://", "https://")):
@@ -63,7 +93,38 @@ def parse_args(argv):
             sys.exit(f"probe.py: only one URL, got {a!r} (see --help)")
         else:
             url, seen_url = a, True
-    return url, runs
+    if prompt is not None and messages is not None:
+        sys.exit("probe.py: use either --prompt or --messages, not both (see --help)")
+    return Options(url, runs, prompt, messages, json_output, help_requested)
+
+
+def load_messages(path):
+    """Load an OpenAI-style chat message list from a JSON file, or exit with a clear message."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError as e:
+        sys.exit(f"probe.py: can't read messages file {path}: {e}")
+    except ValueError as e:
+        sys.exit(f"probe.py: messages file {path} isn't valid JSON: {e}")
+    if isinstance(data, dict):
+        data = data.get("messages")
+    if not isinstance(data, list) or not data:
+        sys.exit(f"probe.py: messages file {path} needs a non-empty list of chat messages")
+    for i, item in enumerate(data):
+        if not isinstance(item, dict) or not isinstance(item.get("role"), str) \
+                or not isinstance(item.get("content"), str):
+            sys.exit(f"probe.py: message {i + 1} in {path} needs string 'role' and 'content'")
+    return data
+
+
+def messages_for(options):
+    """Return (messages, source) for the chosen prompt option."""
+    if options.messages is not None:
+        return load_messages(options.messages), "messages"
+    if options.prompt is not None:
+        return [{"role": "user", "content": options.prompt}], "prompt"
+    return [{"role": "user", "content": PROMPT}], "default"
 
 
 def is_local(url):
@@ -134,37 +195,55 @@ def gpu_name(url):
 
 
 def main():
-    argv = sys.argv[1:]
-    if "-h" in argv or "--help" in argv:
+    opts = parse_args(sys.argv[1:])
+    if opts.help_requested:
         print(__doc__.strip())
         return
-    url, runs = parse_args(argv)
-    url = url.rstrip("/")
+    url = opts.url.rstrip("/")
+    messages, source = messages_for(opts)
 
     try:
         props = call(url + "/props", timeout=10)
     except (urllib.error.URLError, OSError, ValueError) as e:
         sys.exit(f"probe.py: no llama-server at {url} ({e}). Start one with ./rtx-3060/serve.sh first.")
-    build = props.get("build_info", "unknown build")
-    body = {"messages": [{"role": "user", "content": PROMPT}], "max_tokens": 512,
+    build = props.get("build_info", "unknown build") if isinstance(props, dict) else "unknown build"
+    body = {"messages": messages, "max_tokens": 512,
             "temperature": 0, "top_k": 1, "stream": False}
 
-    print(f"server  {url}, llama.cpp {build}")
+    if not opts.json_output:
+        print(f"server  {url}, llama.cpp {build}")
     request_timings(url + "/v1/chat/completions", dict(body, max_tokens=32))          # warmup
     speeds, drafted, accepted = [], 0, 0
-    for i in range(1, runs + 1):
+    for i in range(1, opts.runs + 1):
         t = request_timings(url + "/v1/chat/completions", body)
         speeds.append(t["predicted_per_second"])
         dn, da = t.get("draft_n") or 0, t.get("draft_n_accepted") or 0
         drafted, accepted = drafted + dn, accepted + da
-        acc = f", drafts accepted {da}/{dn} ({da / dn:.0%})" if dn else ", no drafts (MTP off)"
-        print(f"run {i}   {t['predicted_n']} tokens, {t['predicted_per_second']:.2f} tok/s{acc}")
+        if not opts.json_output:
+            acc = f", drafts accepted {da}/{dn} ({da / dn:.0%})" if dn else ", no drafts (MTP off)"
+            print(f"run {i}   {t['predicted_n']} tokens, {t['predicted_per_second']:.2f} tok/s{acc}")
 
     med, mean = statistics.median(speeds), statistics.mean(speeds)
-    mtp = f"MTP on, {accepted / drafted:.0%} of drafts accepted" if drafted else "MTP off"
-    print(f"\nmedian  {med:.1f} tok/s (mean {mean:.1f}) over {runs} runs, {mtp}")
     gpu = gpu_name(url)
-    print(f"share   Qwen4-35B-A3B{' on ' + gpu if gpu else ''}, llama.cpp {build}: {med:.1f} tok/s, {mtp}")
+    if opts.json_output:
+        result = {
+            "url": url,
+            "build": build,
+            "runs": opts.runs,
+            "speeds": speeds,
+            "median_tok_s": med,
+            "mean_tok_s": mean,
+            "draft_n": drafted,
+            "draft_n_accepted": accepted,
+            "acceptance": (accepted / drafted) if drafted else None,
+            "gpu": gpu,
+            "prompt_source": source,
+        }
+        print(json.dumps(result))
+    else:
+        mtp = f"MTP on, {accepted / drafted:.0%} of drafts accepted" if drafted else "MTP off"
+        print(f"\nmedian  {med:.1f} tok/s (mean {mean:.1f}) over {opts.runs} runs, {mtp}")
+        print(f"share   Qwen4-35B-A3B{' on ' + gpu if gpu else ''}, llama.cpp {build}: {med:.1f} tok/s, {mtp}")
 
 
 if __name__ == "__main__":
