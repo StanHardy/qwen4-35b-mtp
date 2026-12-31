@@ -46,11 +46,11 @@ That serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (model `qwen4
 | `./rtx-3060/serve.sh 512k` | 557,056 | q4_0 | 2 | 3,150 MiB |
 | `./rtx-3060/serve.sh 1m` | 1,048,576 | q4_0 | 2 | 500 MiB |
 
-- `build.sh` clones the branch into `llama.cpp-3060/` and builds `llama-server` for CUDA arch 86, the RTX 3060's. `--arch native` builds for the card in the machine, `--dir` puts the clone elsewhere and `--jobs` sets the compile jobs. It needs git, cmake and the CUDA toolkit 12.4 or newer. My builds took 13 and 25 minutes on about 6 CPU threads, the second a fresh clone from GitHub with the default 24 jobs.
+- `build.sh` clones the branch into `llama.cpp-3060/` and builds `llama-server` for CUDA arch 86, the RTX 3060's. `--arch native` builds for the card in the machine, `--dir` puts the clone elsewhere and `--jobs` sets the compile jobs. It needs git, CMake 3.18 or newer, a C++17 compiler (MSVC with the CUDA toolkit on Windows) and the CUDA toolkit 12.4 or newer. On Windows Git Bash, `build.sh` applies `msvc-fixes.patch` and builds `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh` finds it. My builds took 13 and 25 minutes on about 6 CPU threads, the second a fresh clone from GitHub with the default 24 jobs.
 - `download.sh` gets the 32 GB UD-IQ4_XS into `qwen4/`, checks its sha256, and picks up where it was if you run it again after a dropped connection. If you already have the files from `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir qwen4`, they work as they are. `--uncensored` gets the uncensored model instead, see [below](#uncensored).
 - `serve.sh` finds that build on its own, checks the card, the shards and the RAM, sizes the MoE cache to the VRAM that's free, sends one real request after the start and steps the cache down, then the window, if the card runs out of memory. The cache sizes above are for a card with 11,962 MiB free and nothing else on it. With a monitor on the 3060 there is less free and the cache shrinks by the difference, which costs some speed.
 - `--stock` runs the same preset with every switch off, and with `LLAMA_SERVER` pointing at a stock llama-server it runs stock llama.cpp the same way. `--no-mtp` turns MTP off, and `./rtx-3060/serve.sh --help` lists the rest: `--n-max`, `--cache`, `--threads`, `--no-bs`, `--host`, `--port`, `--model`, and extra llama-server flags after `--`.
-- To run llama-server yourself, the first two lines of `serve.sh`'s log are the switches to source (`source rtx-3060/env.sh`, or `env.sh deep` past 32K) and the full llama-server command.
+- To run llama-server yourself, the first two lines of `serve.sh`'s log are the switches to source (`source rtx-3060/env.sh short`, or `QWEN4_DRAFT_UB=<ubatch> source rtx-3060/env.sh deep` past 32K) and the full llama-server command.
 
 ## Uncensored
 
@@ -133,7 +133,7 @@ One chat after each change, Dec 16-17 on master `3f4c934`, 32,768 window, n-max 
 | expert kernels and the decode fusions | 158.5 |
 | verify-width matmuls, a CUDA graph per shape | 164.4 |
 
-- Every kernel switch was checked op by op against the same build with the switch off. On my RTX 3060 `test-backend-ops` passes 13,045 of 13,047 cases of the ops the branch touches with the switches off, on and with every check mode on, 0 differences. The two that fail are flash-attention cases with the `n_kv_max` hint that unpatched master fails on the 3060 by the same margin, The run also skips one MUL_MAT case, f32 with permuted batches, that aborts on unpatched master too.
+- Every kernel switch was checked op by op against the same build with the switch off. On my RTX 3060 `test-backend-ops` passes 13,045 of 13,047 cases of the ops the branch touches with the switches off, on and with every check mode on, 0 differences. The two that fail are flash-attention cases with the `n_kv_max` hint that unpatched master fails on the 3060 by the same margin. The run also skips one MUL_MAT case, f32 with permuted batches, that aborts on unpatched master too.
 - The CPU does little in this setup, since `--moe-cache-cpu-share 0` copies every missed expert to the card and computes it there: the 32k preset ran 168.3 tok/s with 6 threads against 167.4 with 8.
 
 ## What it costs

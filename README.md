@@ -10,6 +10,8 @@ On my RTX 3060 12GB, one chat (`probe.py`'s request, median of 3 runs after a wa
 
 Each row is a paired A/B on one machine with the GGUF and config unchanged and only the MTP flags changing. The test is the is_prime chat, greedy, 512 tokens out, read from the server's own timings, which is exactly what `probe.py` runs.
 
+The row below is the published stock llama.cpp baseline (68.3 / 108.1 tok/s). The patched branch's 77.5 / 170.5 tok/s above is a separate measurement, not a row in this table.
+
 <!-- speed-table:start -->
 | Card | Baseline tok/s | With MTP tok/s | n-max | Acceptance | Contributor |
 |---|---|---|---|---|---|
@@ -17,6 +19,15 @@ Each row is a paired A/B on one machine with the GGUF and config unchanged and o
 
 \* RTX 3060 12GB: UD-IQ4_XS, 32,768 window, f16 cache, the experts in system RAM with llama.cpp's MoE cache on the card (`-cmoe -lm none --moe-cache-mib 6912 --moe-cache-cpu-share 0 -t 8`), llama.cpp master b580dc116e (Dec 22 2026) with `-bs` in both arms, Linux/CUDA, 170 W, VRAM 10,223 MiB off / 10,459 MiB on, `probe.py`'s request, median of 3 runs after a warmup, both arms launched directly with `--parallel 1 --fit off`. The [patched branch](rtx-3060/) runs 77.5 / 170.5 tok/s on the same card.
 <!-- speed-table:end -->
+
+## Requirements
+
+> [!IMPORTANT]
+> - **GPU:** NVIDIA RTX 3060 12 GB (tested); the presets expect about 11.5 GiB free VRAM. A monitor on the card reduces free VRAM and `serve.sh` shrinks the MoE cache to match.
+> - **RAM:** 32 GB system RAM or more; the server takes about 19 GB after the start and up to 28 GiB after long prompts, and `serve.sh` warns below 28,000 MiB available.
+> - **Disk:** about 32 GB for the official model, 52.6 GB with the uncensored model too, plus space for the `llama.cpp-3060` build.
+> - **Software:** CUDA toolkit 12.4 or newer, CMake 3.18 or newer, a C++17 compiler, git, curl, and Python 3 for `probe.py`, `depth.py`, `table.py` and `rtx-3060/strata_vocab.py`.
+> - **OS:** Linux/CUDA, or Windows with Git Bash and MSVC. On Windows, `build.sh` applies `rtx-3060/msvc-fixes.patch` and builds `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh` finds it.
 
 ## Run it
 
@@ -29,12 +40,7 @@ git clone https://github.com/StanHardy/qwen4-35b-mtp && cd qwen4-35b-mtp
 
 That serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (model `qwen4-35b-a3b`), and `python3 probe.py` in a second terminal gives the one-chat number. An agent like Hermes wants a window of at least 64K, so serve the `256k` preset for it.
 
-| preset | window | KV cache | MTP n-max | MoE cache on the card |
-|---|---|---|---|---|
-| `./rtx-3060/serve.sh` (32k) | 32,768 | f16 | 4 | 7,424 MiB |
-| `./rtx-3060/serve.sh 256k` | 262,144 | q4_0 | 2 | 5,200 MiB |
-| `./rtx-3060/serve.sh 512k` | 557,056 | q4_0 | 2 | 3,150 MiB |
-| `./rtx-3060/serve.sh 1m` | 1,048,576 | q4_0 | 2 | 500 MiB |
+The four presets (`32k` default, `256k`, `512k`, `1m`) and their window, KV cache, MTP n-max and MoE cache sizes are in [rtx-3060/README.md](rtx-3060/README.md#run-it).
 
 `./rtx-3060/serve.sh --uncensored` serves the uncensored model, `--no-mtp` turns MTP off (the baseline for `probe.py`), `--stock` turns every switch off, and `./rtx-3060/serve.sh --help` lists the rest. The full flags, the preset details, the uncensored numbers and the Strata comparison are in [rtx-3060/README.md](rtx-3060/README.md).
 
