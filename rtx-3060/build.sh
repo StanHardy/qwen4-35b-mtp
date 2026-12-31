@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# build.sh: get and build the patched llama.cpp for the RTX 3060 (CUDA, any RTX 30 card).
+# build.sh: get and build the patched llama.cpp for the RTX 3060 (CUDA).
 #
 #   ./rtx-3060/build.sh                    clone the qwen4-rtx3060 branch into ./llama.cpp-3060 and build llama-server
 #   ./rtx-3060/build.sh --dir PATH         clone and build somewhere else (an existing clone gets fetched and updated)
-#   ./rtx-3060/build.sh --arch native      CUDA arch: 86 (the default, every RTX 30 card), native, or a list like "86;89"
+#   ./rtx-3060/build.sh --arch native      CUDA arch: 86 (the default), native, or a list like "86;89"
 #   ./rtx-3060/build.sh --jobs N           parallel compile jobs (default: the number of CPUs)
 #
 # Options: --repo URL (default https://github.com/sudoingX/llama.cpp), --ref BRANCH|COMMIT (default the tested commit)

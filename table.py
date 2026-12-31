@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Builds the speed table in README.md from cards/, one file per card.
+"""Builds the speed table in README.md from the cards in cards/.
 
-A new card is one new file in cards/, so two people adding cards never touch the same lines. The README part between
-the speed-table markers is generated, don't edit it by hand.
+The README part between the speed-table markers is generated, don't edit it by hand.
 
 Usage:
-    python3 table.py            # rewrite the tables in README.md
-    python3 table.py --check    # check every card file, change nothing (run this before a PR)
+    python3 table.py            # rewrite the table in README.md
+    python3 table.py --check    # check the card files, change nothing
 """
 import pathlib
 import re
@@ -48,7 +47,6 @@ def load(path):
     row["note"] = " ".join(m[2].split()).replace("](../", "](")  # links are written from cards/, the README sits one up
     if not row["note"]:
         raise ValueError("the footnote under the second --- is empty")
-    row["sweep"] = f"sweeps/{path.name}" if (ROOT / "sweeps" / path.name).exists() else ""
     return row
 
 
@@ -56,8 +54,7 @@ def table(rows):
     rows = sorted(rows, key=lambda r: (-float(r["mtp"]), r["card"]))
     out = [HEAD]
     for r in rows:
-        name = f"[{r['card']}]({r['sweep']})" if r["sweep"] else r["card"]
-        out.append(f"| {name} | {r['baseline']} | {r['mtp']} | {r['n-max']} | {r['acceptance']} | {r['by']} |")
+        out.append(f"| {r['card']} | {r['baseline']} | {r['mtp']} | {r['n-max']} | {r['acceptance']} | {r['by']} |")
     out.append("")
     out += [f"\\* {r['card']}: {r['note']}" for r in rows]
     return "\n".join(out)
@@ -76,7 +73,7 @@ def main():
     if bad:
         sys.exit(1)
     if sys.argv[1:]:
-        print(f"{len(rows)} cards, all good")
+        print(f"{len(rows)} card{'' if len(rows) == 1 else 's'}, all good")
         return
     text = table([r for r in rows if r["build"] == "stock"])
     patched = [r for r in rows if r["build"] == "patched"]
@@ -89,7 +86,7 @@ def main():
     before, rest = readme.split(START)
     after = rest.split(END)[1]
     README.write_text(f"{before}{START}\n{text}\n{END}{after}", encoding="utf-8")
-    print(f"README.md: {len(rows)} cards")
+    print(f"README.md: {len(rows)} card{'' if len(rows) == 1 else 's'}")
 
 
 if __name__ == "__main__":

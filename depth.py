@@ -4,13 +4,12 @@
 probe.py times a short chat. depth.py fills the window first: exactly <depth> tokens of real source code as the
 prompt, then 256 tokens out, greedy, every token clocked as it streams in. It prints the time to the first token,
 the prefill and decode speed from the server's own timings, and with MTP on, how many drafted tokens were accepted.
-It's the request behind the depth tables in sweeps/.
+It's the request behind deep-window depth measurements.
 
 The prompt is llama.cpp's source tree, tokenized by the server: --corpus PATH, or else the tree that LLAMA_SERVER or
-the llama-server on your PATH was built in, ./llama.cpp, ../llama.cpp or ~/llama.cpp. Each sweep names the tag its
-tree was at (b13085 for the Strix Halo ladder), check that tag out to send the same tokens. Each depth is one request
+the llama-server on your PATH was built in, ./llama.cpp, ../llama.cpp or ~/llama.cpp. Check out the llama.cpp tag a measurement was run on to send the same tokens. Each depth is one request
 with the prompt cache off, since each depth is a prefix of the next and a cache hit would fake the prefill. Run it
-against `./serve.sh --no-mtp` and `./serve.sh` with the same window, as with probe.py. A 1M-deep prompt can take an
+against `./rtx-3060/serve.sh --no-mtp` and `./rtx-3060/serve.sh` with the same window, as with probe.py. A 1M-deep prompt can take an
 hour to prefill.
 
 Usage:
@@ -153,7 +152,7 @@ def main():
     try:
         props = json.load(call(url + "/props", timeout=10))
     except (urllib.error.URLError, OSError) as e:
-        sys.exit(f"depth.py: no llama-server at {url} ({e}). Start one with ./serve.sh first.")
+        sys.exit(f"depth.py: no llama-server at {url} ({e}). Start one with ./rtx-3060/serve.sh first.")
     build = props.get("build_info", "unknown build")
     n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
     deepest = max(depths)

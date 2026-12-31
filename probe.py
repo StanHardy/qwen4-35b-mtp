@@ -3,7 +3,7 @@
 
 It sends the request behind every number in the README (the is_prime chat, greedy, 512 tokens out) and reads the
 server's own timings: decode tok/s, and with MTP on, how many drafted tokens the model accepted. Run it once against
-`./serve.sh --no-mtp` and once against `./serve.sh`, same card, same window, nothing else changed. The paired
+`./rtx-3060/serve.sh --no-mtp` and once against `./rtx-3060/serve.sh`, same card, same window, nothing else changed. The paired
 difference is the number worth sharing.
 
 Usage:
@@ -31,7 +31,7 @@ def call(url, body=None, timeout=900):
 
 
 def gpu_name(url):
-    """the GPU behind a local server: nvidia-smi, else the first device llama-server lists (AMD, Intel, Apple)"""
+    """the GPU behind a local server: nvidia-smi, else the first device llama-server lists"""
     if not any(h in url for h in ("127.0.0.1", "localhost", "[::1]")):
         return None
     try:
@@ -50,7 +50,7 @@ def gpu_name(url):
             r = subprocess.run([srv, "--list-devices"], capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.SubprocessError):
             continue
-        # e.g. "  Vulkan0: Radeon 8060S Graphics (RADV GFX1151) (117760 MiB, 117755 MiB free)"
+        # e.g. "  Vulkan0: Generic GPU (driver) (8192 MiB, 8000 MiB free)"
         names = re.findall(r"^\s*[A-Za-z]+\d+: (.+?) \(\d+ MiB, \d+ MiB free\)\s*$", r.stdout + r.stderr, re.M)
         if names:
             return names[0]
@@ -73,7 +73,7 @@ def main():
     try:
         props = call(url + "/props", timeout=10)
     except (urllib.error.URLError, OSError) as e:
-        sys.exit(f"probe.py: no llama-server at {url} ({e}). Start one with ./serve.sh first.")
+        sys.exit(f"probe.py: no llama-server at {url} ({e}). Start one with ./rtx-3060/serve.sh first.")
     build = props.get("build_info", "unknown build")
     body = {"messages": [{"role": "user", "content": PROMPT}], "max_tokens": 512,
             "temperature": 0, "top_k": 1, "stream": False}

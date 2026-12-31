@@ -31,7 +31,7 @@ A long prompt with six vault codes hidden from 3% to 97% of the way through and 
 ## Run it
 
 ```bash
-git clone https://github.com/sudoingX/qwen4-35b-mtp && cd qwen4-35b-mtp
+git clone https://github.com/StanHardy/qwen4-35b-mtp && cd qwen4-35b-mtp
 ./rtx-3060/build.sh
 ./rtx-3060/download.sh
 ./rtx-3060/serve.sh
@@ -46,7 +46,7 @@ That serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (model `qwen4
 | `./rtx-3060/serve.sh 512k` | 557,056 | q4_0 | 2 | 3,150 MiB |
 | `./rtx-3060/serve.sh 1m` | 1,048,576 | q4_0 | 2 | 500 MiB |
 
-- `build.sh` clones the branch into `llama.cpp-3060/` and builds `llama-server` for CUDA arch 86, every RTX 30 card. `--arch native` builds for the card in the machine, `--dir` puts the clone elsewhere and `--jobs` sets the compile jobs. It needs git, cmake and the CUDA toolkit 12.4 or newer. My builds took 13 and 25 minutes on about 6 CPU threads, the second a fresh clone from GitHub with the default 24 jobs.
+- `build.sh` clones the branch into `llama.cpp-3060/` and builds `llama-server` for CUDA arch 86, the RTX 3060's. `--arch native` builds for the card in the machine, `--dir` puts the clone elsewhere and `--jobs` sets the compile jobs. It needs git, cmake and the CUDA toolkit 12.4 or newer. My builds took 13 and 25 minutes on about 6 CPU threads, the second a fresh clone from GitHub with the default 24 jobs.
 - `download.sh` gets the 32 GB UD-IQ4_XS into `qwen4/`, checks its sha256, and picks up where it was if you run it again after a dropped connection. If you already have the files from `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir qwen4`, they work as they are. `--uncensored` gets the uncensored model instead, see [below](#uncensored).
 - `serve.sh` finds that build on its own, checks the card, the shards and the RAM, sizes the MoE cache to the VRAM that's free, sends one real request after the start and steps the cache down, then the window, if the card runs out of memory. The cache sizes above are for a card with 11,962 MiB free and nothing else on it. With a monitor on the 3060 there is less free and the cache shrinks by the difference, which costs some speed.
 - `--stock` runs the same preset with every switch off, and with `LLAMA_SERVER` pointing at a stock llama-server it runs stock llama.cpp the same way. `--no-mtp` turns MTP off, and `./rtx-3060/serve.sh --help` lists the rest: `--n-max`, `--cache`, `--threads`, `--no-bs`, `--host`, `--port`, `--model`, and extra llama-server flags after `--`.
@@ -133,14 +133,14 @@ One chat after each change, Dec 16-17 on master `3f4c934`, 32,768 window, n-max 
 | expert kernels and the decode fusions | 158.5 |
 | verify-width matmuls, a CUDA graph per shape | 164.4 |
 
-- Every kernel switch was checked op by op against the same build with the switch off. On my RTX 5090 laptop `test-backend-ops` passes all 13,047 cases of the ops the branch touches with the switches off, on and with every check mode on, 0 differences, and the full suite's 26,964 with the switches on and off. On my RTX 3060 the same three passes give 13,045 of 13,047 with 0 differences, and the two that fail are flash-attention cases with the `n_kv_max` hint that unpatched master fails on the 3060 by the same margin. Both cards skip one MUL_MAT case, f32 with permuted batches, that aborts on unpatched master too.
+- Every kernel switch was checked op by op against the same build with the switch off. On my RTX 3060 `test-backend-ops` passes 13,045 of 13,047 cases of the ops the branch touches with the switches off, on and with every check mode on, 0 differences. The two that fail are flash-attention cases with the `n_kv_max` hint that unpatched master fails on the 3060 by the same margin, The run also skips one MUL_MAT case, f32 with permuted batches, that aborts on unpatched master too.
 - The CPU does little in this setup, since `--moe-cache-cpu-share 0` copies every missed expert to the card and computes it there: the 32k preset ran 168.3 tok/s with 6 threads against 167.4 with 8.
 
 ## What it costs
 
 - **VRAM:** the 32k preset fills the card, 11,535 MiB after the start and up to 11,663 MiB in a request, where master with its 6,912 MiB cache takes 10,459 MiB and up to 10,525. Nothing else fits next to it.
 - **System RAM:** 17.4 GB of experts live there in pinned memory. The server took 18.4 GiB after the start, 22.3 and 27.7 GiB after the 32K requests in two starts and 25.2 GiB after the 1M prompt, so 32 GB of RAM is the floor, and `serve.sh` warns below 28,000 MiB available.
-- **The draft side changed.** The MTP head scores only the 32,768 tokens in [`draft_vocab.txt`](draft_vocab.txt), the same list as the Strix Halo branch, counted over wikitext-2 train and 24 MB of llama.cpp sources, never the test prompts. The full model verifies every draft, so a token outside the list costs a rejected draft and never a wrong token.
+- **The draft side changed.** The MTP head scores only the 32,768 tokens in [`draft_vocab.txt`](draft_vocab.txt), counted over wikitext-2 train and 24 MB of llama.cpp sources, never the test prompts. The full model verifies every draft, so a token outside the list costs a rejected draft and never a wrong token.
 - **Text:** greedy replies to the short chat change between server starts even on master, which wrote three different replies in four starts with the same flags, and the branch with every switch off wrote the same three. With MTP off and at n-max 6 the branch wrote master's replies byte for byte in every start, and at n-max 4 its 30K recall answer matched master's word for word, and in the last pair of starts its short-chat reply did too, while two earlier starts wrote a fourth one. The `deep` set isn't text-exact by design, and its 256K answer still matched master's and the Dec 17 build's, and its 512K answer matched the Dec 17 build's but not master's.
 - **Prefill at 32K is the weak spot.** The 32k preset keeps llama.cpp's 512-token batches so the card goes to the MoE cache, and a 30K prompt reads at 694 tok/s (43 s). `./rtx-3060/serve.sh --cache 4200 -- -b 4096 -ub 4096` reads it at 1,500 tok/s (20 s) and then decodes 124.4 tok/s there instead of 148.3, and master's `--moe-cache-fit` (`-ub 8192`) reads it at 1,740 tok/s and decodes 93.4.
-- Tested on my RTX 3060 12GB only. Every RTX 30 card is arch 86 and should build and run, untested. The other switches in the branch are experiments I measured and dropped, all off unless set.
+- Tested on my RTX 3060 12GB only. The other switches in the branch are experiments I measured and dropped, all off unless set.
