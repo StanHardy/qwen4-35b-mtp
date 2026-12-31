@@ -11,8 +11,9 @@ if [ ! -f "$_q4_dir/draft_vocab.txt" ]; then
   return 1 2>/dev/null || exit 1
 fi
 
-# MTP draft side: the head scores the 32,768 most frequent tokens, the draft layer's weights move to the GPU, it attends
-# its newest 32K cells kept in a ring, it gets its own scheduler, and the full model still verifies every draft
+# MTP draft side: the head scores the 32,768 token ids in draft_vocab.txt (the first 33 are control ids, then the most
+# frequent text tokens), the draft layer's weights move to the GPU, it attends its newest 32K cells kept in a ring, it
+# gets its own scheduler, and the full model still verifies every draft
 export LLAMA_DRAFT_VOCAB="$_q4_dir/draft_vocab.txt" LLAMA_DRAFT_VOCAB_N=32768
 export LLAMA_DRAFT_LAYER_GPU=1 LLAMA_DRAFT_ATTN_WINDOW=32768 LLAMA_KOPT_DRAFT_RING=1
 export LLAMA_MTP_TWO_SCHED=1 LLAMA_SPEC_PROMPT_SKIP=1
