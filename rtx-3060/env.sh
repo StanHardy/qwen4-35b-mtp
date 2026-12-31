@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on a 12 GB RTX 3060 with the patched llama.cpp (https://github.com/sudoingX/llama.cpp, branch
 # qwen4-rtx3060). rtx-3060/serve.sh sources this for you. To run llama-server by hand, from the qwen4-35b-mtp folder:
-#   source rtx-3060/env.sh          the short-chat set, every kernel switch (the kernels give bitwise the stock results)
+#   source rtx-3060/env.sh short    the short-chat set, every kernel switch (the kernels give bitwise the stock results)
 #   source rtx-3060/env.sh deep     plus the long-context switches, for windows past 32K
 # Stock llama.cpp ignores all of these, and the branch runs like stock without them. More in rtx-3060/README.md
 

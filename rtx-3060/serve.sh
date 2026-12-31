@@ -9,20 +9,25 @@
 #   ./rtx-3060/serve.sh --uncensored   the uncensored model with any preset (./rtx-3060/download.sh --uncensored gets it)
 #   ./rtx-3060/serve.sh --stock   the same preset with every switch off (LLAMA_SERVER=<stock llama-server> runs stock)
 #
-# Options: --uncensored, --stock, --no-mtp, --n-max N, --threads N (default 8), --no-bs, --cache MIB (the MoE cache on
+# Options: --uncensored, --stock, --no-mtp, --n-max N, --threads N (default min(nproc, 8)), --no-bs, --cache MIB (the MoE cache on
 #          the card, sized to the free VRAM by default), --host H (default 127.0.0.1), --port N (default 8080),
 #          --model PATH (a quant's folder or its first .gguf shard), -- <more llama-server args>
-# Env: LLAMA_SERVER (default ./llama.cpp-3060/build/bin/llama-server), QWEN4_MODEL (same as --model),
-#      QWEN4_LOG_DIR (default ~/.cache/qwen4-35b-mtp)
+# Env: LLAMA_SERVER (default ./llama.cpp-3060/build/bin/llama-server; Release/llama-server.exe on Windows),
+#      QWEN4_MODEL (same as --model), QWEN4_LOG_DIR (default ~/.cache/qwen4-35b-mtp)
 #
 # The presets are measured on a headless RTX 3060 12 GB with 11,962 MiB free. With a monitor on the card there is less
 # free, and the MoE cache shrinks by the difference. After the start it waits for /health and sends one real request.
-# When the card runs out of memory the cache steps down 512 MiB (to 256 MiB), then the window 16,384 tokens, 8 tries.
+# When the card runs out of memory the cache steps down 512 MiB (to 256 MiB), then the window 16,384 tokens (down to 16,384).
 set -u -o pipefail
 
 die() { printf 'serve.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 num() { local n=$1 out=''; while [ ${#n} -gt 3 ]; do out=",${n:${#n}-3}$out"; n=${n:0:${#n}-3}; done; printf '%s' "$n$out"; }
+in_range() {
+  local name=$1 val=$2 min=$3 max=$4
+  case $val in ''|*[!0-9]*) die "$name takes a whole number, not '$val'" ;; esac
+  [ "$val" -ge "$min" ] && [ "$val" -le "$max" ] || die "$name must be $min to $max, not $val"
+}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
@@ -46,7 +51,7 @@ while [ $# -gt 0 ]; do
     --host) HOST=${2:?--host needs an address}; shift ;;
     --port) PORT=${2:?--port needs a number}; shift ;;
     --model) PICKED=${2:?--model needs a path}; shift ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; EXTRA=("$@"); break ;;
     *) die "unknown argument: $1 (see ./rtx-3060/serve.sh --help)" ;;
   esac
@@ -68,7 +73,10 @@ if [ -z "$THREADS" ]; then
   THREADS=$(nproc 2>/dev/null || echo 8)
   [ "$THREADS" -gt 8 ] && THREADS=8
 fi
-case "$NMAX$PORT$THREADS${CACHE:-0}" in *[!0-9]*) die "--n-max, --port, --threads and --cache take whole numbers" ;; esac
+in_range --n-max "$NMAX" 1 64
+in_range --port "$PORT" 1 65535
+in_range --threads "$THREADS" 1 256
+in_range --cache "${CACHE:-0}" 0 65536
 
 # engine: the patched llama-server, which stock llama.cpp can stand in for with --stock
 SRV=${LLAMA_SERVER:-}
@@ -93,6 +101,7 @@ GPUQ=$(nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheade
 [ -n "$GPUQ" ] || die "nvidia-smi sees no GPU"
 GPU_NAME=$(cut -d, -f1 <<<"$GPUQ" | sed 's/^ *//')
 FREE=$(cut -d, -f3 <<<"$GPUQ" | tr -d ' ')
+case $FREE in ''|*[!0-9]*) die "nvidia-smi gave no free VRAM number: $GPUQ" ;; esac
 [ "$FREE" -ge 9000 ] || die "only $FREE MiB of VRAM free on $GPU_NAME: the presets need about 11,500 MiB (close what holds the card, nvidia-smi shows it)"
 if [ -z "$CACHE" ]; then
   CACHE=$DEF_CACHE
@@ -132,6 +141,7 @@ fi
 case $MODEL in
   *-00001-of-*.gguf)
     LAST=${MODEL##*-00001-of-}; LAST=${LAST%.gguf}
+    case $LAST in ''|*[!0-9]*) die "can't read the shard count from $MODEL" ;; esac
     i=2
     while [ "$i" -le $((10#$LAST)) ]; do
       SHARD=$(printf '%s-%05d-of-%s.gguf' "${MODEL%-00001-of-*}" "$i" "$LAST")
@@ -156,7 +166,7 @@ if [ "$STOCK" = 0 ]; then
     export QWEN4_DRAFT_UB=$DRAFT_UB
     source "$HERE/env.sh" deep || die "can't source $HERE/env.sh"
   else
-    source "$HERE/env.sh" || die "can't source $HERE/env.sh"
+    source "$HERE/env.sh" short || die "can't source $HERE/env.sh"
   fi
 fi
 
@@ -178,17 +188,25 @@ trap cleanup EXIT
 
 # one start: 0 = serving, 1 = out of GPU memory (try smaller), 2 = try again without -bs; anything else ends the script
 try() {
-  local i r
+  local r t0=$SECONDS
   LOG="$LOGDIR/serve3060_${PRESET}_$([ "$STOCK" = 1 ] && echo stock || echo patched)_$([ "$MTP" = 1 ] && echo "mtp$NMAX" || echo nomtp)_c${CTX}_m${CACHE}_$(date +%Y%m%d_%H%M%S).log"
   local cmd=("$SRV" -m "$MODEL" -a "$NAME" -ngl 99 -fa on -c "$CTX" -ctk "$KV" -ctv "$KV" --parallel 1 --fit off --jinja
     ${SPEC[@]+"${SPEC[@]}"} ${BS[@]+"${BS[@]}"} ${BATCH[@]+"${BATCH[@]}"} -t "$THREADS"
     -cmoe -lm none --moe-cache-mib "$CACHE" --moe-cache-cpu-share 0
     --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --host "$HOST" --port "$PORT" ${EXTRA[@]+"${EXTRA[@]}"})
-  { printf '# %s\n' "$([ "$STOCK" = 1 ] && echo "stock: no switches" || echo "$([ -n "$DRAFT_UB" ] && echo "QWEN4_DRAFT_UB=$DRAFT_UB ")source rtx-3060/env.sh$([ -n "$DRAFT_UB" ] && echo " deep")")"
+  local switches
+  if [ "$STOCK" = 1 ]; then
+    switches="stock: no switches"
+  elif [ -n "$DRAFT_UB" ]; then
+    switches="QWEN4_DRAFT_UB=$DRAFT_UB source rtx-3060/env.sh deep"
+  else
+    switches="source rtx-3060/env.sh short"
+  fi
+  { printf '# %s\n' "$switches"
     printf '%q ' "${cmd[@]}"; printf '\n'; } > "$LOG"
   "${cmd[@]}" >>"$LOG" 2>&1 &
   PID=$!
-  for i in $(seq 1 1800); do
+  while [ $((SECONDS - t0)) -lt 1800 ]; do
     kill -0 "$PID" 2>/dev/null || break
     curl -sf -m 5 "$URL/health" >/dev/null && break
     sleep 1
@@ -208,7 +226,7 @@ try() {
   fi
   wait "$PID" 2>/dev/null; PID=''
   grep -qi 'unknown model architecture' "$LOG" && die "this llama.cpp can't load qwen4, build the branch with ./rtx-3060/build.sh (log: $LOG)"
-  grep -qiE 'out of memory|failed to allocate|resource allocation failed|cublasCreate|cudaMalloc|OutOfMemory' "$LOG" && return 1
+  grep -qiE 'out of memory|failed to allocate|resource allocation failed|cublasCreate|cudaMalloc|OutOfMemory|OutOfDeviceMemory' "$LOG" && return 1
   if [ ${#BS[@]} -gt 0 ]; then
     tail -n 5 "$LOG" >&2; BS=(); say "  llama-server stopped with -bs, trying again without it"; return 2
   fi
@@ -220,7 +238,7 @@ say "engine  $SRV${VER:+ ($VER)}"
 say "gpu     $GPU_NAME, $(num "$FREE") MiB free"
 say "model   $MODEL"
 say "mode    $([ "$STOCK" = 1 ] && echo "stock (every switch off)" || echo "patched (rtx-3060/env.sh$([ -n "$DRAFT_UB" ] && echo " deep"))")"
-for step in 0 1 2 3 4 5 6 7 8; do
+while :; do
   say "start   window $(num "$CTX"), $KV cache, MoE cache $(num "$CACHE") MiB, MTP $([ "$MTP" = 1 ] && echo "on (n-max $NMAX)" || echo off), $THREADS threads$([ ${#EXTRA[@]} -gt 0 ] && echo ", extra: ${EXTRA[*]}")"
   try; rc=$?
   if [ "$rc" = 0 ]; then
@@ -241,14 +259,14 @@ for step in 0 1 2 3 4 5 6 7 8; do
     exit 0
   fi
   [ "$rc" = 2 ] && continue
-  [ "$step" = 8 ] && die "still out of GPU memory: free some VRAM (nvidia-smi shows what holds it) or pick a smaller preset"
   if [ "$CACHE" -gt 256 ]; then
     CACHE=$((CACHE - 512)); [ "$CACHE" -lt 256 ] && CACHE=256
     say "  out of GPU memory, stepping the MoE cache down to $(num "$CACHE") MiB"
-  else
+  elif [ "$CTX" -gt 16384 ]; then
     CTX=$((CTX - 16384))
-    [ "$CTX" -ge 16384 ] || die "out of GPU memory even at a tiny window: free some VRAM (nvidia-smi shows what holds it)"
     say "  out of GPU memory, stepping the window down to $(num "$CTX")"
+  else
+    die "still out of GPU memory: free some VRAM (nvidia-smi shows what holds it) or pick a smaller preset"
   fi
   sleep 2
 done
