@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import paired
+import table
 
 ROOT = Path(__file__).resolve().parent.parent
 BASH = shutil.which("bash") or "bash"
@@ -34,6 +35,7 @@ class PairedUnitTest(unittest.TestCase):
         self.assertEqual((o.preset, o.port, o.runs, o.timeout, o.uncensored, o.model,
                           o.json_output, o.json_out),
                          ("256k", 8090, 5, 60, True, "m.gguf", True, "out.json"))
+        self.assertEqual(paired.parse_args(["--preset", "64k"]).preset, "64k")
 
     def test_parse_args_rejects_bad_values(self):
         self.assert_usage_error(["--preset"], "--preset needs a name")
@@ -82,6 +84,40 @@ class PairedUnitTest(unittest.TestCase):
         self.assertIsNone(no_gain["gain"])
         self.assertIn("gain     n/a", paired.format_text(no_gain))
 
+    def test_parse_card_markdown_options(self):
+        o = paired.parse_args(["--card", "cards/test.md", "--markdown", "--by", "@me",
+                               "--card-name", "Card", "--note", "hello"])
+        self.assertEqual((o.card, o.markdown, o.by, o.card_name, o.note),
+                         ("cards/test.md", True, "@me", "Card", "hello"))
+        o = paired.parse_args([])
+        self.assertEqual((o.card, o.markdown, o.by, o.card_name, o.note),
+                         (None, False, "@your-handle", None, None))
+        for flag in ("--card", "--by", "--card-name", "--note"):
+            self.assert_usage_error([flag], f"{flag} needs a value")
+        self.assert_usage_error(["--card", " "], "--card needs a file")
+        self.assert_usage_error(["--by", " "], "--by needs a name")
+        self.assert_usage_error(["--card-name", " "], "--card-name needs a name")
+        self.assert_usage_error(["--note", " "], "--note needs text")
+        self.assert_usage_error(["--markdown", "--json"], "use either --json or --markdown")
+
+    def test_card_details_markdown_gain_none_and_card_validation(self):
+        cfg = {"n_max": 4, "ctx": 32768, "kv": "f16", "cache_mib": 7424,
+               "switches": "source rtx-3060/env.sh short", "preset": "32k", "gpu": "cfg gpu"}
+        o = paired.parse_args(["--runs", "2"])
+        result = paired.summarize(o, {"median_tok_s": 0.0, "gpu": ""},
+                                  {"median_tok_s": 80.0, "acceptance": 0.8, "gpu": "", "build": "b"})
+        details = paired.card_details(o, result, cfg)
+        self.assertEqual(details["name"], "RTX 3060 12GB")
+        self.assertIn("| RTX 3060 12GB | 0.0 | 80.0 | n/a | 4 | 0.80 | @your-handle |", details["markdown"])
+        self.assertIn("\\* RTX 3060 12GB:", details["markdown"])
+        with self.assertRaises(paired.PairedError) as cm:
+            paired.card_details(paired.parse_args(["--card", "x.md", "--runs", "2"]), result, cfg)
+        self.assertIn("greater than 0", str(cm.exception))
+        no_acc = paired.summarize(o, {"median_tok_s": 60.0}, {"median_tok_s": 80.0})
+        with self.assertRaises(paired.PairedError) as cm:
+            paired.card_details(paired.parse_args(["--markdown"]), no_acc, cfg)
+        self.assertIn("no draft acceptance", str(cm.exception))
+
     def test_hyphen_value_is_not_help(self):
         o = paired.parse_args(["--model", "-h"])
         self.assertEqual(o.model, "-h")
@@ -93,7 +129,8 @@ class PairedUnitTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             paired.main(["--help"])
         self.assertIn("Usage:", out.getvalue())
-        self.assertIn("--json-out", out.getvalue())
+        for flag in ("--json-out", "--card", "--markdown", "--by", "--card-name", "--note"):
+            self.assertIn(flag, out.getvalue())
 
     def test_wait_for_serving_timeout_and_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,11 +157,25 @@ class PairedLifecycleTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         (self.root / "rtx-3060").mkdir()
         shutil.copy(ROOT / "paired.py", self.root / "paired.py")
+        shutil.copy(ROOT / "proctree.py", self.root / "proctree.py")
         self.probe_counter = self.root / "probe.count"
         self.serve_log = self.root / "serve.args"
         self.serve_sh = self.root / "rtx-3060" / "serve.sh"
         self.serve_sh.write_text("""#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$PAIRED_TEST_SERVE_LOG"
+case " $* " in
+  *" --dry-run --json "*)
+    if [ -n "${PAIRED_TEST_SERVE_CONFIG_FAIL:-}" ]; then
+      echo "config broke" >&2
+      exit 2
+    fi
+    if [ -n "${PAIRED_TEST_SERVE_CONFIG:-}" ]; then
+      printf '%s\\n' "$PAIRED_TEST_SERVE_CONFIG"
+    else
+      printf '%s\\n' '{"engine":"fake", "version":"build 1, commit abcdef1", "gpu":"Fake GPU", "free_vram_mib":11962, "model":"/fake/model.gguf", "url":"http://127.0.0.1:8080", "preset":"32k", "ctx":32768, "kv":"f16", "mtp":true, "n_max":4, "threads":8, "cache_mib":7424, "fast_prefill":false, "stock":false, "mode":"patched (rtx-3060/env.sh short)", "switches":"source rtx-3060/env.sh short", "warnings":[], "host":"127.0.0.1", "port":8080, "model_name":"qwen4-35b-a3b", "uncensored":false, "api_key_source":"none", "api_key_path":"", "api_key_env":"", "log_dir":"/tmp", "log_keep":10, "command":["./rtx-3060/serve.sh"]}'
+    fi
+    exit 0 ;;
+esac
 echo "engine  fake"
 if [ -n "${PAIRED_TEST_NO_SERVING:-}" ]; then
   sleep 60
@@ -145,8 +196,12 @@ base = {"url": sys.argv[1], "build": "fake build", "runs": 3, "speeds": [60.0, 6
         "median_tok_s": 60.0, "mean_tok_s": 60.0, "draft_n": 0, "draft_n_accepted": 0,
         "acceptance": None, "gpu": "Fake GPU", "prompt_source": "default"}
 if n > 1:
-    base.update(speeds=[80.0, 80.0, 80.0], median_tok_s=80.0, mean_tok_s=80.0,
-                draft_n=30, draft_n_accepted=24, acceptance=0.8)
+    if os.environ.get("PAIRED_TEST_NO_ACCEPTANCE") == "1":
+        base.update(speeds=[80.0, 80.0, 80.0], median_tok_s=80.0, mean_tok_s=80.0,
+                    draft_n=0, draft_n_accepted=0, acceptance=None)
+    else:
+        base.update(speeds=[80.0, 80.0, 80.0], median_tok_s=80.0, mean_tok_s=80.0,
+                    draft_n=30, draft_n_accepted=24, acceptance=0.8)
 print(json.dumps(base))
 """, encoding="utf-8")
 
@@ -200,6 +255,88 @@ print(json.dumps(base))
         self.assertEqual(r.returncode, 1)
         self.assertIn("paired.py: serve.sh wasn't ready", r.stderr)
         self.assertIn("--- serve.sh output ---", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_card_written_valid_with_table_loader(self):
+        card = self.root / "cards" / "test-gpu.md"
+        card.parent.mkdir()
+        r = self.run_paired("--card", str(card), "--card-name", "Test GPU", "--by", "@tester",
+                            "--note", "A test run on a 3060.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = card.read_text(encoding="utf-8")
+        self.assertTrue(text.endswith("\n"))
+        self.assertEqual(text.count("---\n"), 2)
+        row = table.load(card)
+        self.assertEqual((row["card"], row["baseline"], row["mtp"], row["n-max"],
+                          row["acceptance"], row["by"], row["note"]),
+                         ("Test GPU", "60.0", "80.0", "4", "0.80", "@tester",
+                          "A test run on a 3060."))
+        calls = self.serve_log.read_text().splitlines()
+        self.assertEqual(len(calls), 3)
+        self.assertIn("--dry-run --json", calls[-1])
+        self.assertNotIn("--no-mtp", calls[-1].split())
+
+    def test_card_defaults_notes_and_json_combination(self):
+        card = self.root / "default.md"
+        r = self.run_paired("--card", str(card), "--json", "--by", "@tester")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["gain"], 1.333)
+        row = table.load(card)
+        self.assertEqual(row["card"], "Fake GPU")
+        self.assertEqual(row["by"], "@tester")
+        for part in ("Fake GPU", "32k preset", "32,768 window", "f16 KV cache", "MTP n-max 4",
+                     "MoE cache 7,424 MiB", "source rtx-3060/env.sh short",
+                     "probe.py median of 3 runs", "fake build"):
+            self.assertIn(part, row["note"])
+
+    def test_card_missing_acceptance_writes_nothing(self):
+        card = self.root / "no.md"
+        r = self.run_paired("--card", str(card), env={"PAIRED_TEST_NO_ACCEPTANCE": "1"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("paired.py: the MTP arm has no draft acceptance", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertFalse(card.exists())
+
+    def test_card_config_failures_are_clean_and_write_nothing(self):
+        cases = (
+            ({"PAIRED_TEST_SERVE_CONFIG_FAIL": "1"}, "failed with code 2"),
+            ({"PAIRED_TEST_SERVE_CONFIG": "not json"}, "did not print one JSON object"),
+            ({"PAIRED_TEST_SERVE_CONFIG": '{"n_max": "4"}'}, "has no integer n_max"),
+        )
+        for env, expected in cases:
+            self.probe_counter.unlink(missing_ok=True)
+            card = self.root / "bad.md"
+            r = self.run_paired("--card", str(card), env=env)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn(expected, r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertFalse(card.exists())
+
+    def test_card_write_failure_is_clean(self):
+        card = self.root / "missing" / "card.md"
+        r = self.run_paired("--card", str(card), "--by", "@tester")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("paired.py: can't write", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertFalse(card.exists())
+        self.assertFalse(card.parent.exists())
+
+    def test_markdown_output_row_and_footnote(self):
+        r = self.run_paired("--markdown", "--card-name", "Test GPU", "--by", "@tester",
+                            "--note", "A test run.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("| Test GPU | 60.0 | 80.0 | 1.33x | 4 | 0.80 | @tester |", r.stdout)
+        self.assertIn("\\* Test GPU: A test run.", r.stdout)
+        self.assertNotIn("baseline 60.0 tok/s (MTP off)", r.stdout)
+        calls = self.serve_log.read_text().splitlines()
+        self.assertEqual(len(calls), 3)
+        self.assertIn("--dry-run --json", calls[-1])
+
+    def test_markdown_with_json_fails_cleanly(self):
+        r = self.run_paired("--markdown", "--json")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("paired.py: use either --json or --markdown, not both", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
     def test_probe_failure_is_clean(self):

@@ -10,9 +10,11 @@ Usage:
     python3 paired.py --preset 256k --port 8090 --runs 5
     python3 paired.py --uncensored --fast-prefill --json --json-out paired.json
     python3 paired.py --model qwen4/UD-IQ4_XS --json
+    python3 paired.py --card cards/my-3060.md --by "@myhandle"
+    python3 paired.py --preset 256k --markdown --by "@myhandle"
 
 Options:
-    --preset NAME     32k (default), 256k, 512k or 1m
+    --preset NAME     32k (default), 64k, 256k, 512k or 1m
     --port N          server port on 127.0.0.1 (default 8080)
     --runs N          timed probe runs per arm after one warmup (default 3)
     --uncensored      serve the uncensored model in both arms
@@ -21,27 +23,34 @@ Options:
     --timeout SECS    seconds to wait for "serving" after each start (default 1800)
     --json            print one JSON result object to stdout
     --json-out FILE   also write the JSON result to FILE
+    --card FILE       write a cards/*.md card for the speed table to FILE
+    --markdown        print a speed-table Markdown row and footnote instead of text
+    --by NAME         contributor name for --card or --markdown (default @your-handle)
+    --card-name NAME  card title for --card or --markdown (default the probe GPU name)
+    --note TEXT       footnote note for --card or --markdown (default from the run config)
     -h, --help        show this help
 """
 from dataclasses import dataclass
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+import proctree
+
 ROOT = Path(__file__).resolve().parent
 SERVE = ROOT / "rtx-3060" / "serve.sh"
 PROBE = ROOT / "probe.py"
 BASH = shutil.which("bash") or "bash"
-PRESETS = ("32k", "256k", "512k", "1m")
+PRESETS = ("32k", "64k", "256k", "512k", "1m")
 DEFAULT_PORT = 8080
 DEFAULT_RUNS = 3
 DEFAULT_TIMEOUT = 1800
+DEFAULT_BY = "@your-handle"
 
 
 class PairedError(RuntimeError):
@@ -60,6 +69,11 @@ class Options:
     json_output: bool = False
     json_out: object = None
     help_requested: bool = False
+    card: object = None
+    markdown: bool = False
+    by: str = DEFAULT_BY
+    card_name: object = None
+    note: object = None
 
 
 def usage_error(message):
@@ -90,7 +104,8 @@ def parse_args(argv):
             if value not in PRESETS:
                 usage_error(f"--preset must be one of {', '.join(PRESETS)}, not {value!r}")
             opts.preset = value
-        elif a in ("--port", "--runs", "--timeout", "--model", "--json-out"):
+        elif a in ("--port", "--runs", "--timeout", "--model", "--json-out", "--card",
+                   "--by", "--card-name", "--note"):
             if not args:
                 usage_error(f"{a} needs a value")
             value = args.pop(0)
@@ -102,14 +117,32 @@ def parse_args(argv):
                 opts.timeout = parse_number(a, value, 1)
             elif a == "--model":
                 opts.model = value
-            else:
+            elif a == "--json-out":
                 opts.json_out = value
+            elif a == "--card":
+                if not value.strip():
+                    usage_error("--card needs a file")
+                opts.card = value
+            elif a == "--by":
+                if not value.strip():
+                    usage_error("--by needs a name")
+                opts.by = value
+            elif a == "--card-name":
+                if not value.strip():
+                    usage_error("--card-name needs a name")
+                opts.card_name = value
+            else:
+                if not value.strip():
+                    usage_error("--note needs text")
+                opts.note = value
         elif a == "--uncensored":
             opts.uncensored = True
         elif a == "--fast-prefill":
             opts.fast_prefill = True
         elif a == "--json":
             opts.json_output = True
+        elif a == "--markdown":
+            opts.markdown = True
         elif a in ("-h", "--help"):
             opts.help_requested = True
         elif a.startswith("-"):
@@ -118,6 +151,8 @@ def parse_args(argv):
             usage_error(f"unexpected argument {a}")
     if opts.fast_prefill and opts.preset != "32k":
         usage_error("--fast-prefill works only with the 32k preset")
+    if opts.markdown and opts.json_output:
+        usage_error("use either --json or --markdown, not both")
     return opts
 
 
@@ -169,47 +204,8 @@ def wait_for_serving(log_path, proc, timeout):
 
 
 def stop_server(proc):
-    """Stop serve.sh and its children; a hard kill is the fallback on Windows."""
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        try:
-            proc.send_signal(signal.CTRL_BREAK_EVENT)
-        except (OSError, ValueError):
-            pass
-        try:
-            proc.wait(timeout=8)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass
-        try:
-            proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-    else:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=8)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+    """Stop serve.sh and its whole process tree; wait until the log file is free."""
+    return proctree.stop_popen(proc, timeout=8)
 
 
 def run_probe(opts):
@@ -257,6 +253,87 @@ def run_arm(opts, mtp):
             raise
         finally:
             stop_server(proc)
+
+
+def read_config(opts):
+    """Resolve the exact serving config with serve.sh --dry-run --json."""
+    cmd = serve_command(opts, mtp=True) + ["--dry-run", "--json"]
+    try:
+        r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+    except OSError as e:
+        raise PairedError(f"can't run serve.sh --dry-run --json: {e}")
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip()
+        raise PairedError(f"serve.sh --dry-run --json failed with code {r.returncode}: {detail or 'no output'}")
+    try:
+        config = json.loads(r.stdout)
+    except ValueError as e:
+        raise PairedError(f"serve.sh --dry-run --json did not print one JSON object: {e}")
+    if not isinstance(config, dict):
+        raise PairedError("serve.sh --dry-run --json did not print a JSON object")
+    nmax = config.get("n_max")
+    if not isinstance(nmax, int) or isinstance(nmax, bool):
+        raise PairedError("serve.sh --dry-run --json has no integer n_max")
+    return config
+
+
+def card_details(opts, result, config):
+    """Build the validated card and Markdown text from the result and serve config."""
+    baseline = result["baseline"]
+    mtp = result["mtp"]
+    base_speed = float(baseline["median_tok_s"])
+    mtp_speed = float(mtp["median_tok_s"])
+    acc = mtp.get("acceptance")
+    if not isinstance(acc, (int, float)) or isinstance(acc, bool):
+        raise PairedError("the MTP arm has no draft acceptance, so no card or Markdown row can be made")
+    acc_text = f"{float(acc):.2f}"
+    if not 0 < float(acc_text) <= 1:
+        raise PairedError(f"MTP acceptance {acc!r} can't be written in a card (need 0.01 to 1.00)")
+    if opts.card:
+        if base_speed <= 0 or mtp_speed <= 0:
+            raise PairedError("baseline and MTP median_tok_s must be greater than 0 for a card")
+        if float(f"{base_speed:.1f}") <= 0 or float(f"{mtp_speed:.1f}") <= 0:
+            raise PairedError("speeds round to 0.0, which a card can't use")
+    nmax = config["n_max"]
+    name = opts.card_name
+    if not name:
+        for probe in (mtp, baseline):
+            gpu = probe.get("gpu")
+            if isinstance(gpu, str) and gpu.strip():
+                name = gpu.strip()
+                break
+    if not name:
+        name = "RTX 3060 12GB"
+    name = str(name).strip()
+    by = str(opts.by).strip()
+    if opts.note is not None:
+        note = " ".join(opts.note.split())
+    else:
+        preset = config.get("preset") or result.get("preset") or opts.preset
+        ctx = config.get("ctx")
+        ctx_text = f"{ctx:,}" if isinstance(ctx, int) and not isinstance(ctx, bool) else str(ctx if ctx is not None else "?")
+        kv = config.get("kv") or "?"
+        cache = config.get("cache_mib")
+        cache_text = (f"{cache:,} MiB" if isinstance(cache, int) and not isinstance(cache, bool)
+                      else f"{cache if cache is not None else '?'} MiB")
+        switches = config.get("switches") or "unknown switches"
+        gpu = mtp.get("gpu") or baseline.get("gpu") or config.get("gpu") or name
+        build = mtp.get("build") or baseline.get("build") or "unknown build"
+        note = (f"{gpu}, {preset} preset, {ctx_text} window, {kv} KV cache, MTP n-max {nmax}, "
+                f"MoE cache {cache_text}, {switches}, probe.py median of {result['runs']} runs after one warmup, "
+                f"llama.cpp {build}.")
+    for label, value in (("card name", name), ("--by", by), ("note", note)):
+        if not value:
+            raise PairedError(f"{label} can't be empty")
+        if "|" in value or "\n" in value or "\r" in value:
+            raise PairedError(f"{label} can't contain | or newlines (it breaks the table)")
+    gain = result.get("gain")
+    gain_text = f"{gain:.2f}x" if isinstance(gain, (int, float)) and not isinstance(gain, bool) else "n/a"
+    row = (f"| {name} | {base_speed:.1f} | {mtp_speed:.1f} | {gain_text} | {nmax} | {acc_text} | {by} |")
+    footnote = f"\\* {name}: {note}"
+    card = (f"---\ncard: {name}\nbaseline: {base_speed:.1f}\nmtp: {mtp_speed:.1f}\n"
+            f"n-max: {nmax}\nacceptance: {acc_text}\nby: \"{by}\"\n---\n{note}\n")
+    return {"name": name, "note": note, "card": card, "markdown": f"{row}\n\n{footnote}"}
 
 
 def summarize(opts, baseline, mtp):
@@ -312,6 +389,17 @@ def main(argv=None):
     except KeyboardInterrupt:
         sys.exit("\npaired.py: stopped")
     result = summarize(opts, baseline, mtp)
+    details = None
+    if opts.card or opts.markdown:
+        try:
+            details = card_details(opts, result, read_config(opts))
+        except PairedError as e:
+            sys.exit(f"paired.py: {e}")
+        if opts.card:
+            try:
+                Path(opts.card).write_text(details["card"], encoding="utf-8")
+            except OSError as e:
+                sys.exit(f"paired.py: can't write {opts.card}: {e}")
     if opts.json_out:
         try:
             Path(opts.json_out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -319,6 +407,8 @@ def main(argv=None):
             sys.exit(f"paired.py: can't write {opts.json_out}: {e}")
     if opts.json_output:
         print(json.dumps(result))
+    elif opts.markdown:
+        print(details["markdown"])
     else:
         print(format_text(result))
 
