@@ -140,6 +140,8 @@ printf '%s  %s\\n' '{zeros}' "$1"
                            text=True, timeout=30)
         self.assertEqual(r.returncode, 0)
         self.assertNotIn("set -u", r.stdout)
+        self.assertIn("--progress-interval", r.stdout)
+        self.assertIn("--quiet", r.stdout)
 
     def test_oversized_part_rejected(self):
         part = self.root / (str(MODEL_REL) + ".part")
@@ -287,6 +289,53 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(model.read_bytes(), PATTERN)
         self.assertFalse(list(self.root.rglob("*.part*")))
+
+    def test_progress_lines_show_total_chunks_speed_and_eta(self):
+        model = self.root / MODEL_REL
+        model.parent.mkdir(parents=True)
+        (model.parent / (model.name + ".part.0")).write_bytes(b"01")
+        (model.parent / (model.name + ".part.1")).write_bytes(b"45")
+        r = self.run_small("--no-check", "--progress-interval", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(model.read_bytes(), PATTERN)
+        pattern = re.compile(
+            r"^model\s+\d+\.\d+% \(\d+\.\d+ / \d+\.\d+ GB\), "
+            r"\d+\.\d+ MB/s, .*left.*, chunks \d+% \d+% \d+% \d+%$")
+        lines = [line for line in r.stdout.splitlines() if line.startswith("model")]
+        self.assertTrue(any(pattern.match(line) for line in lines), lines)
+        self.assertTrue(any("100.0%" in line and "chunks 100% 100% 100% 100%" in line
+                            for line in lines), lines)
+
+    def test_progress_interval_zero_prints_start_and_finish(self):
+        r = self.run_small("--no-check", "--progress-interval", "0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [line for line in r.stdout.splitlines() if line.startswith("model")]
+        self.assertGreaterEqual(len(lines), 2, lines)
+        self.assertIn("100.0%", lines[-1])
+
+    def test_quiet_hides_progress_and_single_stream_curl_bar(self):
+        r = self.run_small("--no-check", "--quiet", env={"RANGE_FAIL": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("falling back", r.stdout)
+        self.assertNotIn("chunks ", r.stdout)
+        self.assertIsNone(re.search(r"^\w+\s+\d+\.\d+%", r.stdout, re.M), r.stdout)
+        log = (self.root / "curl.log").read_text().splitlines()
+        single = [line for line in log if " -o " in f" {line} "]
+        self.assertEqual(len(single), 2)
+        for line in single:
+            self.assertNotIn("--progress-bar", line)
+            self.assertIn("-sS", line)
+
+    def test_bad_progress_interval_rejected(self):
+        for value in ("abc", "-1", "3601"):
+            r = self.run_small("--no-check", "--progress-interval", value)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("--progress-interval", r.stderr)
+            self.assertFalse((self.root / "curl.log").exists())
+        r = self.run_small("--no-check", "--progress-interval")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--progress-interval", r.stderr)
+        self.assertFalse((self.root / "curl.log").exists())
 
     def test_range_failure_falls_back_to_single_stream(self):
         r = self.run_small("--no-check", env={"RANGE_FAIL": "1"})

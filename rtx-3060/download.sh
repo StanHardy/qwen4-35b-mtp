@@ -4,7 +4,9 @@
 #   ./rtx-3060/download.sh                 the official model, unsloth's UD-IQ4_XS, into ./qwen4
 #   ./rtx-3060/download.sh --uncensored    OS-Software's uncensored v3 in the same quant, into ./qwen4-uncensored
 #
-# Options: --dir PATH (where the two folders go, default this repo), --no-check (skip the sha256 check at the end)
+# Options: --dir PATH (where the two folders go, default this repo), --no-check (skip the sha256 check at the end),
+#          --progress-interval SECS (seconds between progress lines, default 2; 0 shows only start and finish),
+#          --quiet, -q (hide progress lines and the single-stream curl bar; errors still go to stderr)
 # Both use the same 11.5 GB n-gram table, so the second model you get is a 20.5 GB download. Downloads use 4 parallel
 # range requests when allowed; verified files skip the sha256 check on later runs. Both are pinned to the README versions.
 set -u -o pipefail
@@ -31,18 +33,28 @@ fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 DIR=$(cd "$HERE/.." && pwd)
 HF=${HF_ENDPOINT:-https://huggingface.co}
-KIND=official CHECK=1
+KIND=official CHECK=1 QUIET=0 PROGRESS_INTERVAL=2
 
 while [ $# -gt 0 ]; do
   case $1 in
     --uncensored) KIND=uncensored ;;
     --dir) DIR=${2:?--dir needs a path}; shift ;;
     --no-check) CHECK=0 ;;
-    -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --quiet|-q) QUIET=1 ;;
+    --progress-interval)
+      [ $# -ge 2 ] || die "--progress-interval needs seconds (see ./rtx-3060/download.sh --help)"
+      PROGRESS_INTERVAL=$2; shift ;;
+    -h|--help) sed -n '2,/^set -u -o pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1 (see ./rtx-3060/download.sh --help)" ;;
   esac
   shift
 done
+case $PROGRESS_INTERVAL in
+  ''|*[!0-9]*) die "--progress-interval takes a whole number of seconds, not '$PROGRESS_INTERVAL'" ;;
+esac
+PROGRESS_INTERVAL=$((10#$PROGRESS_INTERVAL))
+[ "$PROGRESS_INTERVAL" -le 3600 ] || die "--progress-interval must be 0 to 3600, not $PROGRESS_INTERVAL"
+if [ "$QUIET" = 1 ]; then SINGLE_PROGRESS=(-sS); else SINGLE_PROGRESS=(--progress-bar); fi
 command -v curl >/dev/null || die "needs curl"
 if [ "$CHECK" = 1 ]; then
   if command -v sha256sum >/dev/null; then
@@ -127,6 +139,40 @@ FREE=$((avail * 1024))
 
 PARTS=4
 
+progress_line() { # LABEL FILE TOTAL START_BYTES START_SECS
+  local label=$1 file=$2 total=$3 start_bytes=$4 start_secs=$5
+  local sum=0 c n start end expected pct elapsed chunk_pct=''
+  for ((c = 0; c < PARTS; c++)); do
+    start=$(( total * c / PARTS ))
+    end=$(( total * (c + 1) / PARTS - 1 ))
+    expected=$(( end - start + 1 ))
+    n=$(size "$file.part.$c")
+    [ "$n" -gt "$expected" ] && n=$expected
+    [ "$n" -lt 0 ] && n=0
+    sum=$((sum + n))
+    if [ "$expected" -gt 0 ]; then pct=$(( n * 100 / expected )); else pct=0; fi
+    chunk_pct="$chunk_pct $pct%"
+  done
+  [ "$sum" -gt "$total" ] && sum=$total
+  elapsed=$(( SECONDS - start_secs ))
+  [ "$elapsed" -lt 0 ] && elapsed=0
+  awk -v label="$label" -v have="$sum" -v total="$total" -v elapsed="$elapsed" \
+      -v start="$start_bytes" -v chunks="$chunk_pct" 'BEGIN {
+    pct = total > 0 ? have * 100 / total : 0
+    speed = elapsed > 0 ? (have - start) / elapsed : 0
+    if (speed < 0) speed = 0
+    if (speed > 0) {
+      eta = (total - have) / speed
+      if (eta < 60) left = sprintf("about %d s left", int(eta + 0.5))
+      else if (eta < 3600) left = sprintf("about %d min left", int(eta / 60 + 0.5))
+      else left = sprintf("about %.1f h left", eta / 3600)
+    } else {
+      left = "time left unknown"
+    }
+    printf "%s   %.1f%% (%.1f / %.1f GB), %.1f MB/s, %s, chunks%s\n", label, pct, have / 1e9, total / 1e9, speed / 1e6, left, chunks
+  }'
+}
+
 range_ok() { # FILE: true when the server honors a byte range (206, not a full 200)
   local code
   # --max-filesize 1 aborts before the body when an ignored Range returns the full file with a
@@ -164,13 +210,34 @@ fetch_chunk() { # FILE SIZE INDEX PARTS (background worker; appends with --range
   [ "$have" = "$expected" ]
 }
 
-parallel_get() { # FILE SIZE
-  local file=$1 total=$2 i pid rc=0
+parallel_get() { # FILE SIZE [LABEL]
+  local file=$1 total=$2 label=${3:-${1##*/}} i pid rc=0 running
   local pids=() chunks=()
+  local start_bytes start_secs
   range_ok "$file" || return 1
+  start_bytes=$(progress "$file")
+  start_secs=$SECONDS
   for i in $(seq 0 $((PARTS - 1))); do
     fetch_chunk "$file" "$total" "$i" "$PARTS" &
     pids+=("$!")
+  done
+  if [ "$QUIET" = 0 ]; then
+    progress_line "$label" "$file" "$total" "$start_bytes" "$start_secs"
+  fi
+  while :; do
+    running=0
+    for pid in "${pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then running=$((running + 1)); fi
+    done
+    [ "$running" -eq 0 ] && break
+    if [ "$PROGRESS_INTERVAL" -gt 0 ]; then
+      sleep "$PROGRESS_INTERVAL"
+      if [ "$QUIET" = 0 ]; then
+        progress_line "$label" "$file" "$total" "$start_bytes" "$start_secs"
+      fi
+    else
+      sleep 1
+    fi
   done
   for pid in "${pids[@]}"; do
     wait "$pid" || rc=1
@@ -180,6 +247,9 @@ parallel_get() { # FILE SIZE
       chunks+=("$file.part.$i")
     done
     if cat "${chunks[@]}" > "$file.part" && [ "$(size "$file.part")" = "$total" ]; then
+      if [ "$QUIET" = 0 ]; then
+        progress_line "$label" "$file" "$total" "$start_bytes" "$start_secs"
+      fi
       rm -f "${chunks[@]}"
       return 0
     fi
@@ -194,7 +264,7 @@ parallel_get() { # FILE SIZE
 single_get() { # LABEL FILE SIZE
   local n try=1
   while [ "$(size "$2.part")" != "$3" ]; do   # each try resumes, and a connection that stalls for a minute counts as dropped
-    curl -fL -C - --connect-timeout 20 --speed-limit 10000 --speed-time 60 --progress-bar -o "$2.part" "$URL/${2##*/}" && break
+    curl -fL -C - --connect-timeout 20 --speed-limit 10000 --speed-time 60 "${SINGLE_PROGRESS[@]}" -o "$2.part" "$URL/${2##*/}" && break
     [ "$try" -lt 5 ] || die "the download keeps stopping, run the same command again and it picks up from there"
     try=$((try + 1))
     say "        connection dropped, picking it up again (try $try of 5)"
@@ -219,7 +289,7 @@ get() { # LABEL FILE SIZE
     # a single-stream .part is used from here on, so old parallel chunks are stale
     rm -f "$2.part".[0-9]*
     single_get "$1" "$2" "$3"
-  elif ! parallel_get "$2" "$3"; then
+  elif ! parallel_get "$2" "$3" "$1"; then
     say "        range download failed, falling back to one connection"
     rm -f "$2.part".[0-9]*
     single_get "$1" "$2" "$3"
