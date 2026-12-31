@@ -8,9 +8,12 @@
 #   ./rtx-3060/serve.sh 1m        1,048,576 window, q4_0 cache, MTP n-max 2
 #   ./rtx-3060/serve.sh --uncensored   the uncensored model with any preset (./rtx-3060/download.sh --uncensored gets it)
 #   ./rtx-3060/serve.sh --stock   the same preset with every switch off (LLAMA_SERVER=<stock llama-server> runs stock)
+#   ./rtx-3060/serve.sh --fast-prefill  32k: base 4,200 MiB MoE cache (shrinks with free VRAM) and -b/-ub 4096 for faster long prompts
+#   ./rtx-3060/serve.sh --dry-run  print the resolved settings and full command, then exit without starting
 #
 # Options: --uncensored, --stock, --no-mtp, --n-max N, --threads N (default min(nproc, 8)), --no-bs, --cache MIB (the MoE cache on
-#          the card, sized to the free VRAM by default), --host H (default 127.0.0.1), --port N (default 8080),
+#          the card, sized to the free VRAM by default), --fast-prefill (32k preset only: base cache 4,200 MiB, shrunk
+#          with free VRAM unless --cache is given, plus -b/-ub 4096 before extra args), --dry-run, --host H (default 127.0.0.1), --port N (default 8080),
 #          --model PATH (a quant's folder or its first .gguf shard), -- <more llama-server args>
 # Env: LLAMA_SERVER (default ./llama.cpp-3060/build/bin/llama-server, or the .exe under build/bin/Release on Windows),
 #      QWEN4_MODEL (same as --model), QWEN4_LOG_DIR (default ~/.cache/qwen4-35b-mtp)
@@ -32,7 +35,7 @@ in_range() {
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 REF_FREE=11962
-PRESET=32k STOCK=0 MTP=1 NMAX='' CACHE='' THREADS='' BSAMP=1 HOST=127.0.0.1 PORT=8080
+PRESET=32k STOCK=0 MTP=1 NMAX='' CACHE='' THREADS='' BSAMP=1 FAST=0 DRYRUN=0 HOST=127.0.0.1 PORT=8080
 EXTRA=()
 MODEL=${QWEN4_MODEL:-$ROOT/qwen4/UD-IQ4_XS}
 NAME=qwen4-35b-a3b GET='./rtx-3060/download.sh' PICKED=''
@@ -45,13 +48,15 @@ while [ $# -gt 0 ]; do
     --uncensored) NAME=qwen4-35b-a3b-uncensored GET='./rtx-3060/download.sh --uncensored' ;;
     --no-mtp) MTP=0 ;;
     --no-bs) BSAMP=0 ;;
+    --fast-prefill) FAST=1 ;;
+    --dry-run) DRYRUN=1 ;;
     --n-max) NMAX=${2:?--n-max needs a number}; shift ;;
     --cache) CACHE=${2:?--cache needs MiB}; shift ;;
     --threads) THREADS=${2:?--threads needs a number}; shift ;;
     --host) HOST=${2:?--host needs an address}; shift ;;
     --port) PORT=${2:?--port needs a number}; shift ;;
     --model) PICKED=${2:?--model needs a path}; shift ;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set -u -o pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; EXTRA=("$@"); break ;;
     *) die "unknown argument: $1 (see ./rtx-3060/serve.sh --help)" ;;
   esac
@@ -68,6 +73,10 @@ case $PRESET in
   512k) CTX=557056  KV=q4_0 DEF_NMAX=2 UB=4096 DEF_CACHE=3150 DRAFT_UB=512 ;;
   1m)   CTX=1048576 KV=q4_0 DEF_NMAX=2 UB=2048 DEF_CACHE=500  DRAFT_UB=128 ;;
 esac
+if [ "$FAST" = 1 ]; then
+  [ "$PRESET" = 32k ] || die "--fast-prefill is tuned for the 32k preset (base cache 4200 MiB and -b/-ub 4096); for other presets pass --cache and -- directly"
+  DEF_CACHE=4200
+fi
 NMAX=${NMAX:-$DEF_NMAX}
 if [ -z "$THREADS" ]; then
   THREADS=$(nproc 2>/dev/null || echo 8)
@@ -156,6 +165,9 @@ MEM_AVAIL=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/n
 case $MEM_AVAIL in ''|*[!0-9]*) MEM_AVAIL=0 ;; esac
 [ "$MEM_AVAIL" -gt 0 ] && [ "$MEM_AVAIL" -lt 28000 ] && \
   say "warning: $MEM_AVAIL MiB of RAM available, the server takes about 19 GB after the start and up to 28 GB after long prompts, it may fail or swap"
+case $HOST in 127.0.0.1|localhost|::1) ;; *)
+  say "warning: serving on $HOST without a password: anyone who can reach port $PORT can use the model" ;;
+esac
 
 # switches: env.sh for the patched kernels, or none of them for --stock
 for v in $(env | grep -oE '^(GGML_CUDA_KOPT_|GGML_SCHED_KOPT_|LLAMA_KOPT_|LLAMA_DRAFT_|LLAMA_MTP_TWO|LLAMA_SPEC_PROMPT|LLAMA_KPOOL_)[A-Z0-9_]*'); do
@@ -170,14 +182,46 @@ if [ "$STOCK" = 0 ]; then
   fi
 fi
 
-(exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && die "port $PORT is already taken, pick another with --port"
-mkdir -p "$LOGDIR" || die "can't write logs to $LOGDIR"
-
 SPEC=()
 [ "$MTP" = 1 ] && SPEC=(--spec-type draft-mtp --spec-draft-n-max "$NMAX")
 BATCH=()
 [ -n "$UB" ] && BATCH=(-b "$UB" -ub "$UB")
-case $HOST in 0.0.0.0|127.0.0.1|localhost|::) URL=http://127.0.0.1:$PORT ;; *) URL=http://$HOST:$PORT ;; esac
+[ "$FAST" = 1 ] && BATCH+=(-b 4096 -ub 4096)
+case $HOST in
+  0.0.0.0|127.0.0.1|localhost|::) URL=http://127.0.0.1:$PORT ;;
+  *:*) URL="http://[$HOST]:$PORT" ;;
+  *) URL=http://$HOST:$PORT ;;
+esac
+build_cmd() {
+  CMD=("$SRV" -m "$MODEL" -a "$NAME" -ngl 99 -fa on -c "$CTX" -ctk "$KV" -ctv "$KV" --parallel 1 --fit off --jinja
+    ${SPEC[@]+"${SPEC[@]}"} ${BS[@]+"${BS[@]}"} ${BATCH[@]+"${BATCH[@]}"} -t "$THREADS"
+    -cmoe -lm none --moe-cache-mib "$CACHE" --moe-cache-cpu-share 0
+    --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --host "$HOST" --port "$PORT" ${EXTRA[@]+"${EXTRA[@]}"})
+}
+switches_cmd() {
+  if [ "$STOCK" = 1 ]; then printf '%s' "stock: no switches"
+  elif [ -n "$DRAFT_UB" ]; then printf '%s' "QWEN4_DRAFT_UB=$DRAFT_UB source rtx-3060/env.sh deep"
+  else printf '%s' "source rtx-3060/env.sh short"; fi
+}
+mode_cmd() {
+  if [ "$STOCK" = 1 ]; then printf '%s' "stock (every switch off)"
+  else printf '%s' "patched (rtx-3060/env.sh $([ -n "$DRAFT_UB" ] && echo deep || echo short))"; fi
+}
+build_cmd
+if [ "$DRYRUN" = 1 ]; then
+  say "engine  $SRV${VER:+ ($VER)}"
+  say "gpu     $GPU_NAME, $(num "$FREE") MiB free"
+  say "model   $MODEL"
+  say "url     $URL"
+  say "preset  $PRESET, window $(num "$CTX"), $KV cache, MTP $([ "$MTP" = 1 ] && echo "on (n-max $NMAX)" || echo off), $THREADS threads"
+  say "cache   $(num "$CACHE") MiB MoE cache$([ "$FAST" = 1 ] && echo " (fast prefill: -b 4096 -ub 4096)")"
+  say "mode    $(mode_cmd)"
+  say "switches $(switches_cmd)"
+  say "command $(printf '%q ' "${CMD[@]}")"
+  exit 0
+fi
+(exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && die "port $PORT is already taken, pick another with --port"
+mkdir -p "$LOGDIR" || die "can't write logs to $LOGDIR"
 PID='' LOG='' TAILPID=''
 cleanup() {
   if [ -n "$TAILPID" ]; then kill "$TAILPID" 2>/dev/null; TAILPID=''; fi
@@ -190,21 +234,10 @@ trap cleanup EXIT
 try() {
   local r t0=$SECONDS
   LOG="$LOGDIR/serve3060_${PRESET}_$([ "$STOCK" = 1 ] && echo stock || echo patched)_$([ "$MTP" = 1 ] && echo "mtp$NMAX" || echo nomtp)_c${CTX}_m${CACHE}_$(date +%Y%m%d_%H%M%S).log"
-  local cmd=("$SRV" -m "$MODEL" -a "$NAME" -ngl 99 -fa on -c "$CTX" -ctk "$KV" -ctv "$KV" --parallel 1 --fit off --jinja
-    ${SPEC[@]+"${SPEC[@]}"} ${BS[@]+"${BS[@]}"} ${BATCH[@]+"${BATCH[@]}"} -t "$THREADS"
-    -cmoe -lm none --moe-cache-mib "$CACHE" --moe-cache-cpu-share 0
-    --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --host "$HOST" --port "$PORT" ${EXTRA[@]+"${EXTRA[@]}"})
-  local switches
-  if [ "$STOCK" = 1 ]; then
-    switches="stock: no switches"
-  elif [ -n "$DRAFT_UB" ]; then
-    switches="QWEN4_DRAFT_UB=$DRAFT_UB source rtx-3060/env.sh deep"
-  else
-    switches="source rtx-3060/env.sh short"
-  fi
-  { printf '# %s\n' "$switches"
-    printf '%q ' "${cmd[@]}"; printf '\n'; } > "$LOG"
-  "${cmd[@]}" >>"$LOG" 2>&1 &
+  build_cmd
+  { printf '# %s\n' "$(switches_cmd)"
+    printf '%q ' "${CMD[@]}"; printf '\n'; } > "$LOG"
+  "${CMD[@]}" >>"$LOG" 2>&1 &
   PID=$!
   while [ $((SECONDS - t0)) -lt 1800 ]; do
     kill -0 "$PID" 2>/dev/null || break
@@ -237,7 +270,7 @@ try() {
 say "engine  $SRV${VER:+ ($VER)}"
 say "gpu     $GPU_NAME, $(num "$FREE") MiB free"
 say "model   $MODEL"
-say "mode    $([ "$STOCK" = 1 ] && echo "stock (every switch off)" || echo "patched (rtx-3060/env.sh $([ -n "$DRAFT_UB" ] && echo deep || echo short))") "
+say "mode    $(mode_cmd)"
 while :; do
   say "start   window $(num "$CTX"), $KV cache, MoE cache $(num "$CACHE") MiB, MTP $([ "$MTP" = 1 ] && echo "on (n-max $NMAX)" || echo off), $THREADS threads$([ ${#EXTRA[@]} -gt 0 ] && echo ", extra: ${EXTRA[*]}")"
   try; rc=$?
@@ -246,7 +279,7 @@ while :; do
       say "warning: $SRV ignored the switches, it looks like stock llama.cpp. Build the branch with ./rtx-3060/build.sh"
     fi
     say ""
-    say "serving $NAME at http://$HOST:$PORT/v1 (OpenAI compatible), window $(num "$CTX")"
+    say "serving $NAME at $URL/v1 (OpenAI compatible), window $(num "$CTX")"
     say "  speed check: python3 $ROOT/probe.py $URL"
     say "  log: $LOG"
     say "  Ctrl+C stops it"

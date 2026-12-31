@@ -25,6 +25,7 @@ if [ -n "${STUB_STARTS:-}" ]; then echo start >> "$STUB_STARTS"; fi
 if [ -n "${STUB_ENV_LOG:-}" ]; then
   echo "LLAMA_KOPT_QSA_LIMIT=${LLAMA_KOPT_QSA_LIMIT:-unset}" >> "$STUB_ENV_LOG"
 fi
+if [ -n "${STUB_ARGS:-}" ]; then printf '%s\n' "$*" >> "$STUB_ARGS"; fi
 case "${STUB_MODE:-oom}" in
   boom)
     echo boom >&2 ;;
@@ -92,6 +93,7 @@ class ServeTest(unittest.TestCase):
         e["QWEN4_LOG_DIR"] = (self.tmp / "logs").as_posix()
         e["STUB_STARTS"] = (self.tmp / "starts.log").as_posix()
         e["STUB_ENV_LOG"] = (self.tmp / "env.log").as_posix()
+        e["STUB_ARGS"] = (self.tmp / "args.log").as_posix()
         e.update(env or {})
         return subprocess.run([BASH, SERVE.as_posix(), *args], capture_output=True,
                               text=True, timeout=60, env=e, cwd=str(ROOT))
@@ -108,6 +110,8 @@ class ServeTest(unittest.TestCase):
         self.assertNotIn("set -u", r.stdout)
         self.assertNotIn("pipefail", r.stdout)
         self.assertIn("min(nproc, 8)", r.stdout)
+        self.assertIn("--fast-prefill", r.stdout)
+        self.assertIn("--dry-run", r.stdout)
 
     def test_rejects_bad_option_values(self):
         for flag, value in (("--port", "0"), ("--port", "65536"), ("--n-max", "0"),
@@ -162,6 +166,82 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("LLAMA_KOPT_QSA_LIMIT=unset",
                       (self.tmp / "env.log").read_text())
+
+    def test_dry_run_prints_resolved_config_without_starting(self):
+        r = self.run_serve("--dry-run", "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        for text in ("engine  ", "gpu     NVIDIA GeForce RTX 3060, 11,962 MiB free",
+                     f"model   {self.model.as_posix()}", "preset  32k", "window 32,768",
+                     "f16 cache", "MTP on (n-max 4)", "cache   7,424 MiB MoE cache",
+                     "mode    patched (rtx-3060/env.sh short)",
+                     "switches source rtx-3060/env.sh short", "command ",
+                     "--spec-type draft-mtp", "--moe-cache-mib 7424", "--parallel 1",
+                     "--fit off"):
+            self.assertIn(text, out)
+        self.assertFalse((self.tmp / "starts.log").exists())
+        self.assertFalse((self.tmp / "logs").exists())
+        self.assertFalse((self.tmp / "args.log").exists())
+
+    def test_fast_prefill_dry_run_sets_cache_and_batch_args(self):
+        r = self.run_serve("--dry-run", "--fast-prefill", "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cache   4,200 MiB MoE cache", r.stdout)
+        self.assertIn("--moe-cache-mib 4200", r.stdout)
+        self.assertIn("-b 4096", r.stdout)
+        self.assertIn("-ub 4096", r.stdout)
+        self.assertNotIn("--moe-cache-mib 7424", r.stdout)
+        self.assertFalse((self.tmp / "starts.log").exists())
+        self.assertFalse((self.tmp / "logs").exists())
+
+    def test_fast_prefill_shrinks_base_cache_with_free_vram(self):
+        r = self.run_serve("--dry-run", "--fast-prefill", "--model", self.model.as_posix(),
+                           "--port", str(self.port), env={"STUB_FREE": "10600"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # 4200 - (11962 - 10600) = 2838, rounded down to a 64 MiB step
+        self.assertIn("cache   2,816 MiB MoE cache", r.stdout)
+        self.assertIn("--moe-cache-mib 2816", r.stdout)
+        self.assertIn("-b 4096", r.stdout)
+        self.assertIn("-ub 4096", r.stdout)
+
+    def test_fast_prefill_respects_explicit_cache(self):
+        r = self.run_serve("--dry-run", "--fast-prefill", "--cache", "4500",
+                           "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--moe-cache-mib 4500", r.stdout)
+        self.assertIn("-b 4096", r.stdout)
+        self.assertIn("-ub 4096", r.stdout)
+
+    def test_fast_prefill_rejected_with_other_presets(self):
+        r = self.run_serve("256k", "--fast-prefill", "--dry-run",
+                           "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--fast-prefill", r.stderr)
+        self.assertIn("32k preset", r.stderr)
+        self.assertFalse((self.tmp / "starts.log").exists())
+
+    def test_ipv6_loopback_host_uses_bracketed_url(self):
+        r = self.run_serve("--dry-run", "--host", "::1", "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"url     http://[::1]:{self.port}", r.stdout)
+        self.assertIn("--host ::1", r.stdout)
+        self.assertNotIn("without a password", r.stdout + r.stderr)
+
+    def test_remote_host_warns_about_missing_password(self):
+        r = self.run_serve("--dry-run", "--host", "0.0.0.0", "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: serving on 0.0.0.0 without a password", r.stdout)
+        self.assertIn("--host 0.0.0.0", r.stdout)
+
+    def test_loopback_host_has_no_remote_warning(self):
+        r = self.run_serve("--dry-run", "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("without a password", r.stdout + r.stderr)
 
     def test_env_short_ignores_caller_deep(self):
         r = subprocess.run([BASH, "-c",
