@@ -12,7 +12,18 @@ set -u -o pipefail
 die() { printf 'download.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 gb() { awk -v b="$1" 'BEGIN {printf "%.1f GB", b / 1e9}'; }
-size() { stat -Lc %s "$1" 2>/dev/null || echo 0; }
+if stat -Lc %s / >/dev/null 2>&1; then
+  size() { stat -Lc %s "$1" 2>/dev/null || echo 0; }
+elif stat -Lf %z / >/dev/null 2>&1; then
+  size() { stat -Lf %z "$1" 2>/dev/null || echo 0; }
+else
+  size() {
+    if [ ! -e "$1" ]; then echo 0; return 0; fi
+    local n
+    n=$(wc -c < "$1" 2>/dev/null)
+    echo "${n// /}"
+  }
+fi
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 DIR=$(cd "$HERE/.." && pwd)
@@ -30,7 +41,15 @@ while [ $# -gt 0 ]; do
   shift
 done
 command -v curl >/dev/null || die "needs curl"
-[ "$CHECK" = 0 ] || command -v sha256sum >/dev/null || die "needs sha256sum (or skip the check with --no-check)"
+if [ "$CHECK" = 1 ]; then
+  if command -v sha256sum >/dev/null; then
+    sha() { sha256sum "$1" | cut -d' ' -f1; }
+  elif command -v shasum >/dev/null; then
+    sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+  else
+    die "needs sha256sum or shasum (or skip the check with --no-check)"
+  fi
+fi
 
 # the pinned files: shard 1 is the model, shard 2 the n-gram table, byte for byte the same in both repos
 MODEL_SIZE=20516282464
@@ -57,9 +76,11 @@ mkdir -p "$OUT" || die "can't write to $OUT"
 
 # the table: share the other model's copy when it's on this disk
 if [ ! -e "$TABLE" ] && [ "$(size "$OTHER")" = "$TABLE_SIZE" ]; then
-  if ln -L "$OTHER" "$TABLE" 2>/dev/null || ln -s "$(realpath "$OTHER")" "$TABLE"; then
+  if ln -L "$OTHER" "$TABLE" 2>/dev/null && [ "$TABLE" -ef "$OTHER" ]; then
     say "table   shared with $OTHER, nothing to download"
     rm -f "$TABLE.part"
+  else
+    rm -f "$TABLE" 2>/dev/null
   fi
 fi
 
@@ -69,7 +90,9 @@ for f in "$MODEL $MODEL_SIZE" "$TABLE $TABLE_SIZE"; do
   p=${f% *} s=${f##* }
   [ -e "$p" ] || NEED=$((NEED + s - $(size "$p.part")))
 done
-FREE=$(($(df -Pk "$OUT" | awk 'NR == 2 {print $4}') * 1024))
+avail=$(df -Pk "$OUT" | awk 'NR == 2 {print $4}')
+case $avail in ''|*[!0-9]*) die "can't read the free space at $OUT (df failed)" ;; esac
+FREE=$((avail * 1024))
 [ "$NEED" -eq 0 ] || [ "$FREE" -gt $((NEED + 1000000000)) ] || \
   die "$(gb "$NEED") to download and only $(gb "$FREE") free at $OUT (another disk works too: --dir PATH, then serve.sh --model)"
 
@@ -81,6 +104,8 @@ get() { # LABEL FILE SIZE
     say "$1   already here: $2"
     return 0
   fi
+  n=$(size "$2.part")
+  [ "$n" -le "$3" ] || die "$2.part is $n bytes and should be $3: delete it and run this again"
   say "$1   $(gb "$3") from $FROM into $OUT"
   local try=1
   while [ "$(size "$2.part")" != "$3" ]; do   # each try resumes, and a connection that stalls for a minute counts as dropped
@@ -98,11 +123,11 @@ get "table" "$TABLE" "$TABLE_SIZE"
 
 # check: a fresh download only gets its real name once its sha256 matches
 for f in "$MODEL $MODEL_SHA" "$TABLE $TABLE_SHA"; do
-  p=${f% *} sha=${f##* } src=''
+  p=${f% *} want=${f##* } src=''
   if [ -e "$p" ]; then src=$p; else src=$p.part; fi
   if [ "$CHECK" = 1 ]; then
     say "sha256  ${p##*/}"
-    if [ "$(sha256sum "$src" | cut -d' ' -f1)" != "$sha" ]; then
+    if [ "$(sha "$src")" != "$want" ]; then
       [ "$src" = "$p" ] && die "$p isn't the version this repo was tested with$WHY: move it away and run this again, or keep it and serve it as it is"
       rm -f "$src"
       die "${p##*/} came down damaged, so I removed it: run this again"
