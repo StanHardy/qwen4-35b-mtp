@@ -143,6 +143,7 @@ esac
 # RAM: the experts stay in system memory, pinned. The server takes about 19 GB after the start and up to 28 GB after
 # long prompts (two 32K starts on Dec 23: 22.3 and 27.7 GiB, the 1M preset 25.2 GiB)
 MEM_AVAIL=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
+case $MEM_AVAIL in ''|*[!0-9]*) MEM_AVAIL=0 ;; esac
 [ "$MEM_AVAIL" -gt 0 ] && [ "$MEM_AVAIL" -lt 28000 ] && \
   say "warning: $MEM_AVAIL MiB of RAM available, the server takes about 19 GB after the start and up to 28 GB after long prompts, it may fail or swap"
 
