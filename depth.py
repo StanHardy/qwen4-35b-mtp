@@ -7,10 +7,11 @@ the prefill and decode speed from the server's own timings, and with MTP on, how
 It's the request behind deep-window depth measurements.
 
 The prompt is llama.cpp's source tree, tokenized by the server: --corpus PATH, or else the tree that LLAMA_SERVER or
-the llama-server on your PATH was built in, ./llama.cpp, ../llama.cpp or ~/llama.cpp. Check out the llama.cpp tag a measurement was run on to send the same tokens. Each depth is one request
-with the prompt cache off, since each depth is a prefix of the next and a cache hit would fake the prefill. Run it
-against `./rtx-3060/serve.sh --no-mtp` and `./rtx-3060/serve.sh` with the same window, as with probe.py. A 1M-deep prompt can take an
-hour to prefill.
+the llama-server on your PATH was built in (including llama.cpp-3060 and Windows build/bin/Release), or ./llama.cpp-3060,
+./llama.cpp, ../llama.cpp-3060, ../llama.cpp, ~/llama.cpp. Check out the llama.cpp tag a measurement was run on to send
+the same tokens. Each depth is one request with the prompt cache off, since each depth is a prefix of the next and a
+cache hit would fake the prefill. Run it against `./rtx-3060/serve.sh --no-mtp` and `./rtx-3060/serve.sh` with the same
+window, as with probe.py. A 1M-deep prompt can take an hour to prefill.
 
 Usage:
     python3 depth.py 131072                                # http://127.0.0.1:8080
@@ -43,20 +44,31 @@ def call(url, body=None, timeout=10800):
 
 
 def find_corpus(given):
+    if given:
+        c = os.path.realpath(os.path.expanduser(given))
+        if os.path.isdir(os.path.join(c, "ggml", "src")):
+            return c
+        sys.exit(f"depth.py: {given} isn't a llama.cpp source tree (no ggml/src in it)")
     here = os.path.dirname(os.path.abspath(__file__))
-    cands = [given] if given else []
+    cands = []
     for srv in (os.environ.get("LLAMA_SERVER"), shutil.which("llama-server")):
-        if srv:  # <tree>/build/bin/llama-server
-            cands.append(os.path.join(os.path.dirname(os.path.realpath(srv)), "..", ".."))
-    cands += [os.path.join(here, "llama.cpp"), os.path.join(here, "..", "llama.cpp"), "~/llama.cpp"]
+        if not srv:
+            continue
+        c = os.path.dirname(os.path.realpath(srv))
+        for _ in range(5):  # <tree>/build/bin/[Release/]llama-server[.exe]
+            cands.append(c)
+            parent = os.path.dirname(c)
+            if parent == c:
+                break
+            c = parent
+    cands += [os.path.join(here, "llama.cpp-3060"), os.path.join(here, "llama.cpp"),
+              os.path.join(here, "..", "llama.cpp-3060"), os.path.join(here, "..", "llama.cpp"), "~/llama.cpp"]
     for c in cands:
         c = os.path.realpath(os.path.expanduser(c))
         if os.path.isdir(os.path.join(c, "ggml", "src")):
             return c
-    if given:
-        sys.exit(f"depth.py: {given} isn't a llama.cpp source tree (no ggml/src in it)")
-    sys.exit("depth.py: no llama.cpp source tree found for the prompt, point --corpus at one "
-             "(git clone https://github.com/ggml-org/llama.cpp)")
+    sys.exit("depth.py: no llama.cpp source tree found for the prompt, point --corpus at one, "
+             "git clone https://github.com/ggml-org/llama.cpp, or build the fork with ./rtx-3060/build.sh")
 
 
 def git_rev(root):
