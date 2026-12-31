@@ -5,16 +5,18 @@ The README part between the speed-table markers is generated, don't edit it by h
 
 Usage:
     python3 table.py            # rewrite the table in README.md
-    python3 table.py --check    # check the card files, change nothing
+    python3 table.py --check    # check the cards and that README.md's table is up to date, change nothing
 """
+import os
 import pathlib
 import re
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
 README = ROOT / "README.md"
 START, END = "<!-- speed-table:start -->", "<!-- speed-table:end -->"
-KEYS = ("card", "baseline", "mtp", "n-max", "acceptance", "build", "by")
+KEYS = ("card", "baseline", "mtp", "n-max", "acceptance", "by")
 HEAD = ("| Card | Baseline tok/s | With MTP tok/s | n-max | Acceptance | Contributor |\n"
         "|---|---|---|---|---|---|")
 
@@ -40,8 +42,6 @@ def load(path):
         raise ValueError(f"n-max should be a whole number, not {row['n-max']!r}")
     if not 0 < float(row["acceptance"]) <= 1:
         raise ValueError(f"acceptance goes from 0 to 1, not {row['acceptance']}")
-    if row["build"] not in ("stock", "patched"):
-        raise ValueError(f"build is stock or patched, not {row['build']!r}")
     if any("|" in v for v in row.values()):
         raise ValueError("no | in the values, it breaks the table")
     row["note"] = " ".join(m[2].split()).replace("](../", "](")  # links are written from cards/, the README sits one up
@@ -60,8 +60,46 @@ def table(rows):
     return "\n".join(out)
 
 
-def main():
-    if sys.argv[1:] not in ([], ["--check"]):
+def read_readme():
+    if not README.is_file():
+        sys.exit("README.md not found")
+    try:
+        return README.read_text(encoding="utf-8")
+    except OSError as e:
+        sys.exit(f"table.py: can't read README.md: {e}")
+
+
+def split_readme(readme):
+    if readme.count(START) != 1 or readme.count(END) != 1:
+        sys.exit("README.md needs one pair of speed-table markers")
+    before, rest = readme.split(START, 1)
+    if END not in rest:
+        sys.exit("README.md needs speed-table:start before speed-table:end")
+    middle, after = rest.split(END, 1)
+    return before, middle, after
+
+
+def write_readme(text):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=ROOT, delete=False) as fh:
+            tmp = fh.name
+            fh.write(text)
+        os.replace(tmp, README)
+        tmp = None
+    except OSError as e:
+        sys.exit(f"table.py: can't write README.md: {e}")
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv not in ([], ["--check"]):
         sys.exit(__doc__)
     rows, bad = [], 0
     for path in sorted((ROOT / "cards").glob("*.md")):
@@ -72,20 +110,17 @@ def main():
             bad += 1
     if bad:
         sys.exit(1)
-    if sys.argv[1:]:
+    if not rows:
+        sys.exit("cards/: no card files found")
+    readme = read_readme()
+    before, middle, after = split_readme(readme)
+    wanted = f"\n{table(rows)}\n"
+    if argv:
+        if middle != wanted:
+            sys.exit("README.md: speed table is out of date, run python3 table.py")
         print(f"{len(rows)} card{'' if len(rows) == 1 else 's'}, all good")
         return
-    text = table([r for r in rows if r["build"] == "stock"])
-    patched = [r for r in rows if r["build"] == "patched"]
-    if patched:
-        text += ("\n\n### On a patched llama.cpp\n\nSame test on a fork with its own kernels, so these don't compare "
-                 "with the stock rows above.\n\n" + table(patched))
-    readme = README.read_text(encoding="utf-8")
-    if readme.count(START) != 1 or readme.count(END) != 1:
-        sys.exit("README.md needs one pair of speed-table markers")
-    before, rest = readme.split(START)
-    after = rest.split(END)[1]
-    README.write_text(f"{before}{START}\n{text}\n{END}{after}", encoding="utf-8")
+    write_readme(f"{before}{START}{wanted}{END}{after}")
     print(f"README.md: {len(rows)} card{'' if len(rows) == 1 else 's'}")
 
 
