@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import shlex
@@ -12,6 +13,8 @@ BASH = shutil.which("bash")
 MODEL_REL = Path("qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
 TABLE_REL = Path("qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf")
 OTHER_REL = Path("qwen4-uncensored/Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-IQ4_XS-00002-of-00002.gguf")
+PATTERN = b"0123456789abcdef"
+GOOD_SHA = hashlib.sha256(PATTERN).hexdigest()
 
 
 class DownloadTest(unittest.TestCase):
@@ -28,18 +31,63 @@ class DownloadTest(unittest.TestCase):
         body = re.sub(r"TABLE_SIZE=\d+", "TABLE_SIZE=16", body)
         self.script.write_text(body, encoding="utf-8")
         self.stub("curl", """#!/bin/sh
-echo "$*" >> "$CURL_LOG"
+case " $* " in
+  *" -w "*) ;;
+  *) echo "$*" >> "$CURL_LOG" ;;
+esac
 out=""
+range=""
+write_out=""
+max_filesize=""
 while [ $# -gt 0 ]; do
-  if [ "$1" = "-o" ]; then
-    out=$2
-    shift 2
-  else
-    shift
-  fi
+  case $1 in
+    -o) out=$2; shift 2 ;;
+    --range) range=$2; shift 2 ;;
+    -w) write_out=$2; shift 2 ;;
+    --max-filesize) max_filesize=$2; shift 2 ;;
+    *) shift ;;
+  esac
 done
+pattern=0123456789abcdef
+if [ -n "$write_out" ]; then
+  if [ "$range" = "0-0" ] && [ "${RANGE_IGNORED:-0}" = 1 ]; then
+    if [ -z "$max_filesize" ]; then
+      # Model curl without a size cap reading the whole oversized 200 body.
+      i=0
+      while [ "$i" -lt 20000 ]; do printf '%s' "$pattern" > /dev/null; i=$((i + 1)); done
+      echo preflight-streamed-oversized-body >> "$CURL_LOG"
+      printf '200'
+      exit 0
+    fi
+    # A Content-Length larger than --max-filesize aborts before any body arrives.
+    printf '200'
+    exit 63
+  else
+    printf '206'
+  fi
+  exit 0
+fi
 if [ -n "$out" ]; then
-  printf '0123456789abcdef' > "$out"
+  printf '%s' "$pattern" > "$out"
+  exit 0
+fi
+if [ -n "$range" ]; then
+  if [ "${RANGE_FAIL:-0}" = 1 ]; then exit 1; fi
+  if [ "${RANGE_IGNORED:-0}" = 1 ] || [ "${RANGE_IGNORED_AFTER_PROBE:-0}" = 1 ]; then
+    if [ "${RANGE_BIG:-0}" = 1 ]; then
+      i=0
+      while [ "$i" -lt 20000 ]; do printf '%s' "$pattern"; i=$((i + 1)); done
+      echo full >> "$CURL_LOG"
+    else
+      printf '%s' "$pattern"
+    fi
+    exit 0
+  fi
+  start=${range%-*}
+  end=${range#*-}
+  n=$((end - start + 1))
+  printf '%s' "${pattern:$start:$n}"
+  exit 0
 fi
 exit 0
 """)
@@ -50,6 +98,7 @@ else
   printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fake 999999999 0 500000000 1% /'
 fi
 """)
+        self.stub("sleep", "#!/bin/sh\nexit 0\n")
         real_ln = shlex.quote(shutil.which("ln"))
         self.stub("ln", f"""#!/bin/sh
 if [ "${{LN_FAIL:-0}}" = 1 ]; then
@@ -63,6 +112,19 @@ exec {real_ln} "$@"
         path = self.bin / name
         path.write_text(text)
         os.chmod(path, 0o755)
+
+    def set_valid_sha(self):
+        text = self.script.read_text(encoding="utf-8")
+        text = re.sub(r"MODEL_SHA=\w+", f"MODEL_SHA={GOOD_SHA}", text)
+        text = re.sub(r"TABLE_SHA=\w+", f"TABLE_SHA={GOOD_SHA}", text)
+        self.script.write_text(text, encoding="utf-8")
+
+    def install_bad_sha(self):
+        zeros = "0" * 64
+        self.stub("sha256sum", f"""#!/bin/sh
+echo called >> "$SHA_CALLED"
+printf '%s  %s\\n' '{zeros}' "$1"
+""")
 
     def run_small(self, *args, env=None):
         e = dict(os.environ)
@@ -97,9 +159,14 @@ exec {real_ln} "$@"
         r = self.run_small("--no-check")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("ready", r.stdout)
-        self.assertEqual((self.root / MODEL_REL).stat().st_size, 16)
-        self.assertEqual((self.root / TABLE_REL).stat().st_size, 16)
-        self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 2)
+        self.assertEqual((self.root / MODEL_REL).read_bytes(), PATTERN)
+        self.assertEqual((self.root / TABLE_REL).read_bytes(), PATTERN)
+        self.assertFalse(list(self.root.rglob("*.verified")))
+        self.assertFalse(list(self.root.rglob("*.part*")))
+        log = (self.root / "curl.log").read_text().splitlines()
+        self.assertEqual(len(log), 8)  # 4 range chunks per file
+        for byte_range in ("0-3", "4-7", "8-11", "12-15"):
+            self.assertTrue(any(f"--range {byte_range}" in line for line in log), byte_range)
 
     def test_bad_sha_removes_part_and_fails(self):
         r = self.run_small()
@@ -107,6 +174,7 @@ exec {real_ln} "$@"
         self.assertIn("came down damaged", r.stderr)
         self.assertFalse((self.root / (str(MODEL_REL) + ".part")).exists())
         self.assertFalse((self.root / MODEL_REL).exists())
+        self.assertFalse(list(self.root.rglob("*.part.[0-9]*")))
 
     def test_shared_table_is_hardlink(self):
         other = self.root / OTHER_REL
@@ -116,7 +184,7 @@ exec {real_ln} "$@"
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("table   shared with", r.stdout)
         self.assertTrue(os.path.samefile(self.root / TABLE_REL, other))
-        self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 1)
+        self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 4)
 
     def test_hardlink_failure_never_symlinks(self):
         other = self.root / OTHER_REL
@@ -126,6 +194,141 @@ exec {real_ln} "$@"
         self.assertEqual(r.returncode, 0, r.stderr)
         table = self.root / TABLE_REL
         self.assertFalse(table.is_symlink())
-        self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 2)
+        self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 8)
         tokens = [tok for line in (self.root / "ln.log").read_text().splitlines() for tok in line.split()]
         self.assertNotIn("-s", tokens)
+
+    def test_ranged_download_writes_verified_markers(self):
+        self.set_valid_sha()
+        r = self.run_small()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for rel in (MODEL_REL, TABLE_REL):
+            path = self.root / rel
+            self.assertEqual(path.read_bytes(), PATTERN)
+            marker = self.root / (str(rel) + ".verified")
+            self.assertTrue(marker.is_file())
+            fields = marker.read_text().rstrip("\n").split("\t")
+            self.assertEqual(len(fields), 4)
+            self.assertEqual(fields[0], GOOD_SHA)
+            self.assertEqual(fields[1], "16")
+            self.assertEqual(fields[2], str(int(path.stat().st_mtime)))
+            self.assertTrue(fields[3].endswith(path.name), fields[3])
+
+    def test_verified_marker_skips_hash_until_mtime_changes(self):
+        self.set_valid_sha()
+        first = self.run_small()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.install_bad_sha()
+        sha_called = self.root / "sha_called"
+        second = self.run_small(env={"SHA_CALLED": str(sha_called)})
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("already verified", second.stdout)
+        self.assertFalse(sha_called.exists())
+        self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 8)
+
+        model = self.root / MODEL_REL
+        st = model.stat()
+        os.utime(model, (st.st_atime, st.st_mtime + 10))
+        third = self.run_small(env={"SHA_CALLED": str(sha_called)})
+        self.assertEqual(third.returncode, 1)
+        self.assertIn("isn't the version this repo was tested with", third.stderr)
+        self.assertTrue(sha_called.exists())
+
+    def test_stale_marker_fields_force_rehash(self):
+        self.set_valid_sha()
+        first = self.run_small()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        marker = self.root / (str(MODEL_REL) + ".verified")
+        fields = marker.read_text().split("\t")
+        fields[0] = "0" * 64
+        fields[3] = "/somewhere/else"
+        marker.write_text("\t".join(fields))
+        self.install_bad_sha()
+        sha_called = self.root / "sha_called"
+        r = self.run_small(env={"SHA_CALLED": str(sha_called)})
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(sha_called.exists())
+        self.assertIn("isn't the version this repo was tested with", r.stderr)
+
+    def test_chunked_resume_uses_existing_chunks(self):
+        model = self.root / MODEL_REL
+        model.parent.mkdir(parents=True)
+        (model.parent / (model.name + ".part.0")).write_bytes(b"0123")
+        (model.parent / (model.name + ".part.1")).write_bytes(b"45")
+        (model.parent / (model.name + ".part.2")).write_bytes(b"89ab")
+        r = self.run_small("--no-check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(model.read_bytes(), PATTERN)
+        self.assertFalse(list(self.root.rglob("*.part*")))
+        log = (self.root / "curl.log").read_text().splitlines()
+        self.assertEqual(len(log), 6)  # 2 ranges for model + 4 for table
+        model_log = [line for line in log if MODEL_REL.name in line]
+        self.assertEqual(len(model_log), 2)
+        self.assertTrue(any("--range 6-7" in line for line in model_log))
+        self.assertTrue(any("--range 12-15" in line for line in model_log))
+        for unused in ("0-3", "4-7", "8-11"):
+            self.assertFalse(any(f"--range {unused}" in line for line in model_log), unused)
+
+    def test_preflight_fallback_removes_stale_chunks(self):
+        model = self.root / MODEL_REL
+        model.parent.mkdir(parents=True)
+        (model.parent / (model.name + ".part.0")).write_bytes(b"stale")
+        r = self.run_small("--no-check", env={"RANGE_IGNORED": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(model.read_bytes(), PATTERN)
+        self.assertFalse(list(self.root.rglob("*.part*")))
+
+    def test_partial_single_stream_removes_stale_chunks(self):
+        model = self.root / MODEL_REL
+        model.parent.mkdir(parents=True)
+        (model.parent / (model.name + ".part")).write_bytes(b"0123")
+        (model.parent / (model.name + ".part.0")).write_bytes(b"stale")
+        r = self.run_small("--no-check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(model.read_bytes(), PATTERN)
+        self.assertFalse(list(self.root.rglob("*.part*")))
+
+    def test_range_failure_falls_back_to_single_stream(self):
+        r = self.run_small("--no-check", env={"RANGE_FAIL": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("falling back", r.stdout)
+        self.assertEqual((self.root / MODEL_REL).read_bytes(), PATTERN)
+        self.assertEqual((self.root / TABLE_REL).read_bytes(), PATTERN)
+        self.assertFalse(list(self.root.rglob("*.part*")))
+        log = (self.root / "curl.log").read_text().splitlines()
+        self.assertEqual(sum(1 for line in log if " -o " in f" {line} "), 2)
+
+    def test_ignored_ranges_fall_back_to_single_stream(self):
+        r = self.run_small("--no-check", env={"RANGE_IGNORED": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("falling back", r.stdout)
+        self.assertEqual((self.root / MODEL_REL).read_bytes(), PATTERN)
+        self.assertEqual((self.root / TABLE_REL).read_bytes(), PATTERN)
+        self.assertFalse(list(self.root.rglob("*.part*")))
+        log = (self.root / "curl.log").read_text().splitlines()
+        self.assertFalse(any("--range" in line for line in log))
+        self.assertEqual(sum(1 for line in log if " -o " in f" {line}"), 2)
+
+    def test_preflight_does_not_stream_oversized_ignored_range_response(self):
+        r = self.run_small("--no-check", env={"RANGE_IGNORED": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("falling back", r.stdout)
+        self.assertEqual((self.root / MODEL_REL).read_bytes(), PATTERN)
+        self.assertEqual((self.root / TABLE_REL).read_bytes(), PATTERN)
+        self.assertFalse(list(self.root.rglob("*.part*")))
+        log = (self.root / "curl.log").read_text()
+        self.assertNotIn("preflight-streamed-oversized-body", log)
+        self.assertFalse(any("--range" in line for line in log.splitlines()))
+
+    def test_ignored_range_after_probe_is_capped_and_falls_back(self):
+        r = self.run_small("--no-check", env={"RANGE_IGNORED_AFTER_PROBE": "1", "RANGE_BIG": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("falling back", r.stdout)
+        self.assertEqual((self.root / MODEL_REL).read_bytes(), PATTERN)
+        self.assertEqual((self.root / TABLE_REL).read_bytes(), PATTERN)
+        self.assertFalse(list(self.root.rglob("*.part*")))
+        log = (self.root / "curl.log").read_text()
+        lines = log.splitlines()
+        self.assertNotIn("full", log)
+        self.assertEqual(len([line for line in lines if "--range" in line]), 8)
+        self.assertEqual(sum(1 for line in lines if " -o " in f" {line} "), 2)

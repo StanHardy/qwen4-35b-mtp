@@ -5,8 +5,8 @@
 #   ./rtx-3060/download.sh --uncensored    OS-Software's uncensored v3 in the same quant, into ./qwen4-uncensored
 #
 # Options: --dir PATH (where the two folders go, default this repo), --no-check (skip the sha256 check at the end)
-# Both use the same 11.5 GB n-gram table, so the second model you get is a 20.5 GB download. A file that's already there
-# stays, and a stopped download picks up where it was. Both are pinned to the version the README's numbers come from.
+# Both use the same 11.5 GB n-gram table, so the second model you get is a 20.5 GB download. Downloads use 4 parallel
+# range requests when allowed; verified files skip the sha256 check on later runs. Both are pinned to the README versions.
 set -u -o pipefail
 
 die() { printf 'download.sh: %s\n' "$*" >&2; exit 1; }
@@ -14,8 +14,10 @@ say() { printf '%s\n' "$*"; }
 gb() { awk -v b="$1" 'BEGIN {printf "%.1f GB", b / 1e9}'; }
 if stat -Lc %s / >/dev/null 2>&1; then
   size() { stat -Lc %s "$1" 2>/dev/null || echo 0; }
+  mtime() { stat -Lc %Y "$1" 2>/dev/null || true; }
 elif stat -Lf %z / >/dev/null 2>&1; then
   size() { stat -Lf %z "$1" 2>/dev/null || echo 0; }
+  mtime() { stat -Lf %m "$1" 2>/dev/null || true; }
 else
   size() {
     if [ ! -e "$1" ]; then echo 0; return 0; fi
@@ -23,6 +25,7 @@ else
     n=$(wc -c < "$1" 2>/dev/null | tr -d ' ')
     case $n in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
   }
+  mtime() { printf ''; }
 fi
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -50,6 +53,28 @@ if [ "$CHECK" = 1 ]; then
     die "needs sha256sum or shasum (or skip the check with --no-check)"
   fi
 fi
+
+# bytes already on disk for FILE: its .part file plus any parallel .part.N chunks
+progress() { # FILE
+  local n c
+  n=$(size "$1.part")
+  for c in "$1.part".[0-9]*; do
+    [ -e "$c" ] && n=$((n + $(size "$c")))
+  done
+  printf '%s' "$n"
+}
+
+marker_matches() { # FILE WANT_SHA
+  local marker="$1.verified" m_sha m_size m_time m_path
+  [ -f "$marker" ] || return 1
+  IFS=$'\t' read -r m_sha m_size m_time m_path < "$marker" || return 1
+  [ "$m_sha" = "$2" ] && [ "$m_size" = "$(size "$1")" ] && \
+    [ "$m_time" = "$(mtime "$1")" ] && [ "$m_path" = "$1" ]
+}
+
+write_marker() { # FILE SHA
+  printf '%s\t%s\t%s\t%s\n' "$2" "$(size "$1")" "$(mtime "$1")" "$1" > "$1.verified"
+}
 
 # the pinned files: shard 1 is the model, shard 2 the n-gram table, byte for byte the same in both repos
 MODEL_SIZE=20516282464
@@ -89,7 +114,7 @@ NEED=0
 for f in "$MODEL $MODEL_SIZE" "$TABLE $TABLE_SIZE"; do
   p=${f% *} s=${f##* }
   [ -e "$p" ] || {
-    have=$(size "$p.part")
+    have=$(progress "$p")
     [ "$have" -le "$s" ] || have=$s
     NEED=$((NEED + s - have))
   }
@@ -99,6 +124,85 @@ case $avail in ''|*[!0-9]*) die "can't read the free space at $OUT (df failed)" 
 FREE=$((avail * 1024))
 [ "$NEED" -eq 0 ] || [ "$FREE" -gt $((NEED + 1000000000)) ] || \
   die "$(gb "$NEED") to download and only $(gb "$FREE") free at $OUT (another disk works too: --dir PATH, then serve.sh --model)"
+
+PARTS=4
+
+range_ok() { # FILE: true when the server honors a byte range (206, not a full 200)
+  local code
+  # --max-filesize 1 aborts before the body when an ignored Range returns the full file with a
+  # larger Content-Length, and stops an unknown-length body after 1 byte (no whole-file stream).
+  code=$(curl -fsL --range 0-0 --max-filesize 1 --connect-timeout 20 --speed-limit 10000 --speed-time 60 -sS \
+    -o /dev/null -w '%{http_code}' "$URL/${1##*/}" 2>/dev/null || true)
+  [ "$code" = 206 ]
+}
+
+fetch_chunk() { # FILE SIZE INDEX PARTS (background worker; appends with --range)
+  local file=$1 total=$2 index=$3 parts=$4
+  local start=$(( total * index / parts ))
+  local end=$(( total * (index + 1) / parts - 1 ))
+  local expected=$(( end - start + 1 ))
+  local chunk="$file.part.$index" have before try=1
+
+  have=$(size "$chunk")
+  if [ "$have" -gt "$expected" ]; then
+    : > "$chunk" || return 1
+    have=0
+  fi
+  while [ "$have" -lt "$expected" ]; do
+    before=$have
+    # cap the body at need + 1 bytes so a server that ignores --range can never dump a full file into a chunk
+    curl -fL --range "$((start + have))-$end" --connect-timeout 20 --speed-limit 10000 --speed-time 60 -sS \
+      "$URL/${file##*/}" 2>/dev/null | head -c $((expected - have + 1)) >> "$chunk" || true
+    have=$(size "$chunk")
+    [ "$have" -le "$expected" ] || return 1
+    if [ "$have" -lt "$expected" ] && [ "$have" = "$before" ]; then
+      [ "$try" -lt 5 ] || return 1
+      try=$((try + 1))
+      sleep 3
+    fi
+  done
+  [ "$have" = "$expected" ]
+}
+
+parallel_get() { # FILE SIZE
+  local file=$1 total=$2 i pid rc=0
+  local pids=() chunks=()
+  range_ok "$file" || return 1
+  for i in $(seq 0 $((PARTS - 1))); do
+    fetch_chunk "$file" "$total" "$i" "$PARTS" &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || rc=1
+  done
+  if [ "$rc" = 0 ]; then
+    for i in $(seq 0 $((PARTS - 1))); do
+      chunks+=("$file.part.$i")
+    done
+    if cat "${chunks[@]}" > "$file.part" && [ "$(size "$file.part")" = "$total" ]; then
+      rm -f "${chunks[@]}"
+      return 0
+    fi
+  fi
+  for i in $(seq 0 $((PARTS - 1))); do
+    rm -f "$file.part.$i"
+  done
+  rm -f "$file.part"
+  return 1
+}
+
+single_get() { # LABEL FILE SIZE
+  local n try=1
+  while [ "$(size "$2.part")" != "$3" ]; do   # each try resumes, and a connection that stalls for a minute counts as dropped
+    curl -fL -C - --connect-timeout 20 --speed-limit 10000 --speed-time 60 --progress-bar -o "$2.part" "$URL/${2##*/}" && break
+    [ "$try" -lt 5 ] || die "the download keeps stopping, run the same command again and it picks up from there"
+    try=$((try + 1))
+    say "        connection dropped, picking it up again (try $try of 5)"
+    sleep 3
+  done
+  n=$(size "$2.part")
+  [ "$n" = "$3" ] || die "$2.part is $n bytes and should be $3: delete it and run this again"
+}
 
 get() { # LABEL FILE SIZE
   local n
@@ -111,16 +215,15 @@ get() { # LABEL FILE SIZE
   n=$(size "$2.part")
   [ "$n" -le "$3" ] || die "$2.part is $n bytes and should be $3: delete it and run this again"
   say "$1   $(gb "$3") from $FROM into $OUT"
-  local try=1
-  while [ "$(size "$2.part")" != "$3" ]; do   # each try resumes, and a connection that stalls for a minute counts as dropped
-    curl -fL -C - --connect-timeout 20 --speed-limit 10000 --speed-time 60 --progress-bar -o "$2.part" "$URL/${2##*/}" && break
-    [ "$try" -lt 5 ] || die "the download keeps stopping, run the same command again and it picks up from there"
-    try=$((try + 1))
-    say "        connection dropped, picking it up again (try $try of 5)"
-    sleep 3
-  done
-  n=$(size "$2.part")
-  [ "$n" = "$3" ] || die "$2.part is $n bytes and should be $3: delete it and run this again"
+  if [ "$n" -gt 0 ]; then
+    # a single-stream .part is used from here on, so old parallel chunks are stale
+    rm -f "$2.part".[0-9]*
+    single_get "$1" "$2" "$3"
+  elif ! parallel_get "$2" "$3"; then
+    say "        range download failed, falling back to one connection"
+    rm -f "$2.part".[0-9]*
+    single_get "$1" "$2" "$3"
+  fi
 }
 get "model" "$MODEL" "$MODEL_SIZE"
 get "table" "$TABLE" "$TABLE_SIZE"
@@ -130,14 +233,24 @@ for f in "$MODEL $MODEL_SHA" "$TABLE $TABLE_SHA"; do
   p=${f% *} want=${f##* } src=''
   if [ -e "$p" ]; then src=$p; else src=$p.part; fi
   if [ "$CHECK" = 1 ]; then
-    say "sha256  ${p##*/}"
-    if [ "$(sha "$src")" != "$want" ]; then
-      [ "$src" = "$p" ] && die "$p isn't the version this repo was tested with$WHY: move it away and run this again, or keep it and serve it as it is"
-      rm -f "$src"
-      die "${p##*/} came down damaged, so I removed it: run this again"
+    if [ "$src" = "$p" ] && marker_matches "$p" "$want"; then
+      say "sha256  ${p##*/} already verified (size and mtime unchanged)"
+    else
+      say "sha256  ${p##*/}"
+      if [ "$(sha "$src")" != "$want" ]; then
+        if [ "$src" = "$p" ]; then
+          rm -f "$p.verified"
+          die "$p isn't the version this repo was tested with$WHY: move it away and run this again, or keep it and serve it as it is"
+        fi
+        rm -f "$src" "$p.verified"
+        die "${p##*/} came down damaged, so I removed it: run this again"
+      fi
+      [ "$src" = "$p" ] || mv "$src" "$p" || die "can't write $p"
+      write_marker "$p" "$want" || die "can't write $p.verified"
     fi
+  else
+    [ "$src" = "$p" ] || mv "$src" "$p" || die "can't write $p"
   fi
-  [ "$src" = "$p" ] || mv "$src" "$p" || die "can't write $p"
 done
 say ""
 if [ "$DIR" = "$(cd "$HERE/.." && pwd)" ]; then
