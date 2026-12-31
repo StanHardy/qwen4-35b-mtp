@@ -218,6 +218,56 @@ class TableTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["README.md", "cards", "rtx-3060"])
         self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()), ["README.md", "serve.sh"])
 
+    def test_write_failure_leaves_both_readmes_unchanged(self):
+        self.write_synced_readme()
+        self.readme.write_text(self.readme.read_text().replace("| 60.0 |", "| 61.0 |"))
+        self.serve.write_text(self.serve.read_text().replace("DEF_CACHE=7424", "DEF_CACHE=7000"),
+                              encoding="utf-8")
+        old_readme = self.readme.read_text()
+        old_rtx = self.rtx_readme.read_text()
+        real = tempfile.NamedTemporaryFile
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(table.tempfile, "NamedTemporaryFile", side_effect=flaky):
+            code, _, _ = self.call_main([])
+        self.assertIn("rtx-3060/README.md: can't write: disk full", str(code))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.readme.read_text(), old_readme)
+        self.assertEqual(self.rtx_readme.read_text(), old_rtx)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["README.md", "cards", "rtx-3060"])
+        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()), ["README.md", "serve.sh"])
+
+    def test_replace_failure_rolls_back_first_readme(self):
+        self.write_synced_readme()
+        self.readme.write_text(self.readme.read_text().replace("| 60.0 |", "| 61.0 |"))
+        self.serve.write_text(self.serve.read_text().replace("DEF_CACHE=7424", "DEF_CACHE=7000"),
+                              encoding="utf-8")
+        old_readme = self.readme.read_text()
+        old_rtx = self.rtx_readme.read_text()
+        real = os.replace
+        calls = []
+
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("replace failed")
+            return real(src, dst)
+
+        with mock.patch.object(table.os, "replace", side_effect=flaky):
+            code, _, _ = self.call_main([])
+        self.assertIn("rtx-3060/README.md: can't write: replace failed", str(code))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.readme.read_text(), old_readme)
+        self.assertEqual(self.rtx_readme.read_text(), old_rtx)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["README.md", "cards", "rtx-3060"])
+        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()), ["README.md", "serve.sh"])
+
     def test_write_updates_preset_table_from_serve(self):
         self.write_synced_readme()
         self.serve.write_text(self.serve.read_text().replace("DEF_CACHE=7424", "DEF_CACHE=7000"),

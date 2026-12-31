@@ -152,7 +152,8 @@ def read_rtx_readme(path):
         sys.exit(f"rtx-3060/README.md: can't read: {e}")
 
 
-def write_atomic(path, text, error_label):
+def stage_file(path, text, error_label):
+    """Write text to a temp file beside path and return the temp path, or exit cleanly."""
     tmp = None
     try:
         try:
@@ -167,20 +168,58 @@ def write_atomic(path, text, error_label):
                 os.chmod(tmp, mode)
             except OSError:
                 pass
-        os.replace(tmp, path)
-        tmp = None
+        return tmp
     except OSError as e:
-        sys.exit(f"{error_label}: can't write: {e}")
-    finally:
         if tmp is not None:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+        sys.exit(f"{error_label}: {e}")
 
 
-def write_readme(text):
-    write_atomic(README, text, "table.py: can't write README.md")
+def discard_file(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def write_files(updates):
+    """Stage every update to a temp file, then replace all targets.
+
+    Each update is (path, new_text, old_text, error_label). Nothing is replaced
+    until every temp file is written and chmodded; a failed later replace restores
+    targets already replaced from their old text.
+    """
+    staged = []
+    try:
+        for path, text, old_text, error_label in updates:
+            staged.append((stage_file(path, text, error_label), path, old_text, error_label))
+    except BaseException:
+        for tmp, _, _, _ in staged:
+            discard_file(tmp)
+        raise
+    replaced = []
+    for i, (tmp, path, old_text, error_label) in enumerate(staged):
+        try:
+            os.replace(tmp, path)
+        except OSError as e:
+            for rest, _, _, _ in staged[i:]:
+                discard_file(rest)
+            for _, old_path, old, old_label in reversed(replaced):
+                backup = None
+                try:
+                    backup = stage_file(old_path, old, old_label)
+                    os.replace(backup, old_path)
+                    backup = None
+                except (OSError, SystemExit):
+                    pass
+                finally:
+                    if backup is not None:
+                        discard_file(backup)
+            sys.exit(f"{error_label}: {e}")
+        replaced.append((tmp, path, old_text, error_label))
 
 
 def main(argv=None):
@@ -213,8 +252,11 @@ def main(argv=None):
             sys.exit("rtx-3060/README.md: preset table is out of date, run python3 table.py")
         print(f"{len(rows)} card{'' if len(rows) == 1 else 's'}, all good")
         return
-    write_readme(f"{before}{START}{wanted}{END}{after}")
-    write_atomic(rtx_readme_path, f"{pbefore}{PSTART}{wanted_presets}{PEND}{pafter}", "rtx-3060/README.md")
+    write_files([
+        (README, f"{before}{START}{wanted}{END}{after}", readme, "table.py: can't write README.md"),
+        (rtx_readme_path, f"{pbefore}{PSTART}{wanted_presets}{PEND}{pafter}", rtx_readme,
+         "rtx-3060/README.md: can't write"),
+    ])
     print(f"README.md: {len(rows)} card{'' if len(rows) == 1 else 's'}")
 
 
