@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $JOBS in 0|''|*[!0-9]*) die "--jobs takes a whole number of at least 1" ;; esac
+case $JOBS in ''|*[!0-9]*) die "--jobs takes a whole number of at least 1" ;; *[1-9]*) ;; *) die "--jobs takes a whole number of at least 1" ;; esac
 
 # Windows/MSVC: the pinned commit has two CUDA template expressions that MSVC rejects, msvc-fixes.patch has the fixes
 USE_PATCH=0

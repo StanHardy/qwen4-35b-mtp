@@ -88,7 +88,11 @@ fi
 NEED=0
 for f in "$MODEL $MODEL_SIZE" "$TABLE $TABLE_SIZE"; do
   p=${f% *} s=${f##* }
-  [ -e "$p" ] || NEED=$((NEED + s - $(size "$p.part")))
+  [ -e "$p" ] || {
+    have=$(size "$p.part")
+    [ "$have" -le "$s" ] || have=$s
+    NEED=$((NEED + s - have))
+  }
 done
 avail=$(df -Pk "$OUT" | awk 'NR == 2 {print $4}')
 case $avail in ''|*[!0-9]*) die "can't read the free space at $OUT (df failed)" ;; esac

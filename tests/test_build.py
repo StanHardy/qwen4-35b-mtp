@@ -52,7 +52,7 @@ exit 0
 
     def test_jobs_zero_and_non_numeric_rejected(self):
         clone = self.root / "clone"
-        for value in ("0", "abc"):
+        for value in ("0", "00", "abc"):
             r = self.run_build("--jobs", value, "--dir", str(clone))
             self.assertEqual(r.returncode, 1)
             self.assertIn("--jobs takes a whole number of at least 1", r.stderr)
