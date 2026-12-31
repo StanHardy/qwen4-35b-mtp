@@ -16,6 +16,7 @@ say() { printf '%s\n' "$*"; }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
+PATCH=$HERE/msvc-fixes.patch
 REPO=https://github.com/sudoingX/llama.cpp
 BRANCH=qwen4-rtx3060
 TESTED=8326b562193de2755c46e908ac4809fec089aa58
@@ -31,12 +32,16 @@ while [ $# -gt 0 ]; do
     --jobs) JOBS=${2:?--jobs needs a number}; shift ;;
     --repo) REPO=${2:?--repo needs a URL or path}; shift ;;
     --ref) REF=${2:?--ref needs a branch or commit}; shift ;;
-    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1 (see ./rtx-3060/build.sh --help)" ;;
   esac
   shift
 done
 case $JOBS in ''|*[!0-9]*) die "--jobs takes a whole number" ;; esac
+
+# Windows/MSVC: the pinned commit has two CUDA template expressions that MSVC rejects, msvc-fixes.patch has the fixes
+USE_PATCH=0
+case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) [ -f "$PATCH" ] && USE_PATCH=1 ;; esac
 
 command -v git >/dev/null || die "needs git"
 command -v cmake >/dev/null || die "needs cmake 3.18 or newer (pip install cmake works)"
@@ -62,7 +67,11 @@ case $WANT in *[!0-9a-f]*) ;; *) [ ${#WANT} -ge 7 ] && IS_SHA=1 ;; esac
 FETCH=$BRANCH
 [ "$IS_SHA" = 0 ] && FETCH=$WANT
 if [ -d "$DIR/.git" ]; then
-  [ -n "$(git -C "$DIR" status --porcelain --untracked-files=no)" ] && die "$DIR has local changes, commit or stash them first"
+  if [ -n "$(git -C "$DIR" status --porcelain --untracked-files=no)" ]; then
+    # only the MSVC patch from an earlier run may be there: undo it, the checkout and patch step below put it back
+    [ "$USE_PATCH" = 1 ] && git -C "$DIR" apply -R --check "$PATCH" 2>/dev/null || die "$DIR has local changes, commit or stash them first"
+    git -C "$DIR" apply -R "$PATCH" || die "can't undo $PATCH in $DIR"
+  fi
   say "fetch   $REPO ($FETCH) into $DIR"
   git -C "$DIR" fetch -q "$REPO" "$FETCH" || die "git fetch failed"
 else
@@ -79,6 +88,14 @@ else
 fi
 say "source  $(git -C "$DIR" log -1 --format='%h %cd %s' --date=short)"
 [ "$(git -C "$DIR" rev-parse HEAD)" = "$TESTED" ] || say "        (not the tested commit $TESTED)"
+if [ "$USE_PATCH" = 1 ]; then
+  if git -C "$DIR" apply --check "$PATCH" 2>/dev/null; then
+    git -C "$DIR" apply "$PATCH" || die "can't apply $PATCH"
+    say "patch   $(basename "$PATCH") (MSVC compile fixes)"
+  elif ! git -C "$DIR" apply -R --check "$PATCH" 2>/dev/null; then
+    say "        $(basename "$PATCH") doesn't apply to this source, building it unpatched"
+  fi
+fi
 
 # the build: CUDA, static, llama-server only
 say "build   CUDA arch $ARCH, nvcc $NVCC, $JOBS jobs (10 to 40 minutes on a desktop CPU)"
@@ -88,6 +105,8 @@ LOG=$DIR/build-3060.log
   && cmake --build "$DIR/build" --config Release -j "$JOBS" --target llama-server; } >"$LOG" 2>&1 \
   || { tail -n 30 "$LOG" >&2; die "the build failed, the whole log is $LOG"; }
 SRV=$DIR/build/bin/llama-server
+[ -x "$SRV" ] || SRV=$DIR/build/bin/Release/llama-server.exe   # Visual Studio generator (Windows)
+[ -x "$SRV" ] || SRV=$DIR/build/bin/llama-server.exe
 [ -x "$SRV" ] || die "no llama-server after the build, see $LOG"
 "$SRV" --help 2>&1 | grep -q 'draft-mtp' || die "$SRV has no draft-mtp, this isn't the right tree"
 say ""

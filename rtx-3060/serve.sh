@@ -73,7 +73,8 @@ case "$NMAX$PORT$THREADS${CACHE:-0}" in *[!0-9]*) die "--n-max, --port, --thread
 # engine: the patched llama-server, which stock llama.cpp can stand in for with --stock
 SRV=${LLAMA_SERVER:-}
 if [ -z "$SRV" ]; then
-  for c in "$ROOT/llama.cpp-3060/build/bin/llama-server" "$(command -v llama-server 2>/dev/null)"; do
+  for c in "$ROOT/llama.cpp-3060/build/bin/llama-server" "$ROOT/llama.cpp-3060/build/bin/Release/llama-server.exe" \
+           "$ROOT/llama.cpp-3060/build/bin/llama-server.exe" "$(command -v llama-server 2>/dev/null)"; do
     if [ -n "$c" ] && [ -x "$c" ]; then SRV=$c; break; fi
   done
 fi

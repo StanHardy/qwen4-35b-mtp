@@ -1,0 +1,40 @@
+diff --git a/ggml/src/ggml-cuda/kopt-smallk.cu b/ggml/src/ggml-cuda/kopt-smallk.cu
+index 9e319eb73..64c3ef658 100644
+--- a/ggml/src/ggml-cuda/kopt-smallk.cu
++++ b/ggml/src/ggml-cuda/kopt-smallk.cu
+@@ -610,11 +610,10 @@ static int kopt_smallk_rows() {
+ template <ggml_type type, int ncols_dst, int group_width>
+ static void kopt_smallk_launch_r(const void * vx, const block_q8_1 * vy, float * dst, const int nrows_x, const int blocks_per_row_x,
+         const int nwarps_stock, const int stride_row_x, const int stride_col_y, const int stride_col_dst, cudaStream_t stream) {
+-    constexpr int groups_per_warp = WARP_SIZE/group_width;
+     const dim3 block_dims(WARP_SIZE, KOPT_SK_NWARPS, 1);
+     const auto go = [&](auto r_tag) {
+         constexpr int R = decltype(r_tag)::value;
+-        constexpr int rows_per_block = KOPT_SK_NWARPS*groups_per_warp*R;
++        constexpr int rows_per_block = KOPT_SK_NWARPS*(WARP_SIZE/group_width)*R;
+         const dim3 block_nums((nrows_x + rows_per_block - 1)/rows_per_block, 1, 1);
+         if (R == 1 && kopt_smallk_rs()) {
+             kopt_mmvq_smallk<type, ncols_dst, 1, group_width, true><<<block_nums, block_dims, 0, stream>>>(
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 958879a0c..a84529b50 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -2288,8 +2288,6 @@ static bool mul_mat_vec_q_ids1_rowpar_launch(
+         static const int nwarps  = std::clamp(kopt_env_int("GGML_CUDA_KOPT_MMVQ1_NW", 4), 1, KOPT_MMVQ1_MAX_NWARPS);
+         static const int rpw_env = kopt_env_int("GGML_CUDA_KOPT_MMVQ1_RPW", 2);
+         const int rpw = rpw_env >= 4 ? 4 : (rpw_env <= 1 ? 1 : 2);
+-        // the slices are the warps of the stock block, of the GENERIC table only
+-        constexpr int c_nslices = calc_nwarps(type, 1, MMVQ_PARAMETERS_GENERIC);
+         if (!enabled || table_id != MMVQ_PARAMETERS_GENERIC || warp_size != 32 || nsamples_dst != 1 ||
+                 fusion.shared_up != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                 fusion.x_scale != nullptr || fusion.gate_scale != nullptr) {
+@@ -2313,6 +2311,9 @@ static bool mul_mat_vec_q_ids1_rowpar_launch(
+             constexpr bool c_fusion = decltype(fusion_tag)::value;
+             typedef std::remove_pointer_t<decltype(dst_d)> dst_t;
+             constexpr ggml_type c_type_dst = std::is_same_v<dst_t, float> ? GGML_TYPE_F32 : GGML_TYPE_BF16;
++            // the slices are the warps of the stock block, of the GENERIC table only (inside the lambda: MSVC cannot use a
++            // constexpr local of the enclosing template function as a template argument here)
++            constexpr int c_nslices = calc_nwarps(type, 1, MMVQ_PARAMETERS_GENERIC);
+             launch(mul_mat_vec_q_ids1_rowpar<type, c_rpw, c_nslices, c_fusion, c_type_dst>, dst_d);
+         };
+         const auto launch_fusion = [&](auto rpw_tag, auto * dst_d) {
