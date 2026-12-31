@@ -2,6 +2,44 @@
 
 Qwen4-35B-A3B at UD-IQ4_XS is 17.4 GB of experts and 3.0 GB of everything else, so on a 12 GB RTX 3060 the experts live in system RAM and llama.cpp's MoE cache keeps the ones in use on the card. On Dec 16 and 17 I wrote new CUDA kernels and fusions for that setup and tuned the MTP draft side, and on Dec 23 I rebased them onto llama.cpp master `b580dc116e` (Dec 22) and measured again on my RTX 3060. The build is [sudoingX/llama.cpp, branch `qwen4-rtx3060`](https://github.com/sudoingX/llama.cpp/tree/qwen4-rtx3060), one commit on that master. [`build.sh`](build.sh) builds it and [`serve.sh`](serve.sh) runs it with the switches in [`env.sh`](env.sh) turned on.
 
+## Contents
+
+- [Run it](#run-it)
+- [The numbers](#the-numbers)
+- [Uncensored](#uncensored)
+- [Strata](#strata)
+- [What's in the branch](#whats-in-the-branch)
+- [What it costs](#what-it-costs)
+
+## Run it
+
+```bash
+git clone https://github.com/StanHardy/qwen4-35b-mtp && cd qwen4-35b-mtp
+./rtx-3060/doctor.sh   # optional: check tools, GPU, VRAM, RAM and disk
+./rtx-3060/build.sh
+./rtx-3060/download.sh
+./rtx-3060/serve.sh
+```
+
+That serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (model `qwen4-35b-a3b`), and `python3 probe.py` in a second terminal gives the one-chat number. An agent like Hermes wants a window of at least 64K, so serve the `256k` preset for it.
+
+<!-- preset-table:start -->
+| preset | window | KV cache | MTP n-max | MoE cache on the card |
+|---|---|---|---|---|
+| `./rtx-3060/serve.sh` (32k) | 32,768 | f16 | 4 | 7,424 MiB |
+| `./rtx-3060/serve.sh 256k` | 262,144 | q4_0 | 2 | 5,200 MiB |
+| `./rtx-3060/serve.sh 512k` | 557,056 | q4_0 | 2 | 3,150 MiB |
+| `./rtx-3060/serve.sh 1m` | 1,048,576 | q4_0 | 2 | 500 MiB |
+<!-- preset-table:end -->
+
+- `doctor.sh` checks git, curl, Python 3, CMake 3.18+, nvcc (CUDA 12.4+), a C++17 compiler, the NVIDIA GPU and free VRAM, system RAM and free disk, prints `ok`, `warn`, `fail` or `note` lines, with fixes when needed, and exits 1 if a check fails.
+- `build.sh` clones the branch into `llama.cpp-3060/` and builds `llama-server` for CUDA arch 86, the RTX 3060's. `--arch native` builds for the card in the machine, `--dir` puts the clone elsewhere and `--jobs` sets the compile jobs. It needs git, CMake 3.18 or newer, a C++17 compiler (MSVC with the CUDA toolkit on Windows) and the CUDA toolkit 12.4 or newer, and it uses `ccache` automatically when `ccache` is on `PATH`. A clone that is already at the wanted commit skips `git fetch` and checkout. On Windows Git Bash, `build.sh` applies `msvc-fixes.patch` and builds `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh` finds it. My builds took 13 and 25 minutes on about 6 CPU threads, the second a fresh clone from GitHub with the default 24 jobs.
+- `download.sh` gets the 32 GB UD-IQ4_XS into `qwen4/`, checks its sha256, and picks up where it was if you run it again after a dropped connection. It downloads in 4 parallel range requests with per-chunk resume, and falls back to one stream if the server does not honor byte ranges. After a full sha256 check it writes a `.verified` marker next to each file; later runs skip the hash while size and mtime stay the same (`--no-check` skips the check and the marker). If you already have the files from `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir qwen4`, they work as they are. `--uncensored` gets the uncensored model instead, see [below](#uncensored).
+- `serve.sh` finds that build on its own, checks the card, the shards and the RAM, sizes the MoE cache to the VRAM that's free, sends one real request after the start and steps the cache down, then the window, if the card runs out of memory. The cache sizes above are for a card with 11,962 MiB free and nothing else on it. With a monitor on the 3060 there is less free and the cache shrinks by the difference, which costs some speed. `--dry-run` prints the resolved engine, GPU, model, URL, cache, switch source and full command, then exits without starting the server.
+- `--fast-prefill` (32k preset only) sets the base MoE cache to 4,200 MiB, which shrinks with free VRAM like the other presets unless `--cache` is given, and passes `-b 4096 -ub 4096` before extra args. A 30K prompt then reads at 1,500 tok/s (20 s) instead of 694 tok/s (43 s), and decode there is 124.4 instead of 148.3 tok/s. With `--host` other than `127.0.0.1`, `localhost` or `::1`, `serve.sh` warns that the API has no password and anyone who can reach the port can use the model.
+- `--stock` runs the same preset with every switch off, and with `LLAMA_SERVER` pointing at a stock llama-server it runs stock llama.cpp the same way. `--no-mtp` turns MTP off, and `./rtx-3060/serve.sh --help` lists the rest: `--dry-run`, `--fast-prefill`, `--n-max`, `--cache`, `--threads`, `--no-bs`, `--host`, `--port`, `--model`, and extra llama-server flags after `--`.
+- To run llama-server yourself, the first two lines of `serve.sh`'s log are the switches to source (`source rtx-3060/env.sh short`, or `QWEN4_DRAFT_UB=<ubatch> source rtx-3060/env.sh deep` past 32K) and the full llama-server command.
+
 ## The numbers
 
 My RTX 3060 on Dec 23, one chat with `probe.py`'s request (median of 3 after a warmup), 32,768 window, f16 K/V, MTP n-max 4 and `-bs` everywhere:
@@ -27,30 +65,6 @@ A long prompt with six vault codes hidden from 3% to 97% of the way through and 
 
 - Master at 256K and 512K ran its own `--moe-cache-fit`, which picked a 1,996 MiB cache with `-ub 4096` at 256K and 1,836 MiB with `-ub 1024` at 512K, 12 threads both times. At 256K it reads the prompt 10% faster than the branch and decodes at 57% of its speed, at 512K it reads at 67% of the branch's speed and decodes at 55%.
 - Master doesn't open the 1M window on this card. Its `--moe-cache-fit` gives up there, and with the branch's 1M flags, or with `-ub 512` and a 256 MiB cache, it runs out of memory reserving its compute buffers, 3,547 and 2,515 MiB.
-
-## Run it
-
-```bash
-git clone https://github.com/StanHardy/qwen4-35b-mtp && cd qwen4-35b-mtp
-./rtx-3060/build.sh
-./rtx-3060/download.sh
-./rtx-3060/serve.sh
-```
-
-That serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (model `qwen4-35b-a3b`), and `python3 probe.py` in a second terminal gives the one-chat number. An agent like Hermes wants a window of at least 64K, so serve the `256k` preset for it.
-
-| preset | window | KV cache | MTP n-max | MoE cache on the card |
-|---|---|---|---|---|
-| `./rtx-3060/serve.sh` (32k) | 32,768 | f16 | 4 | 7,424 MiB |
-| `./rtx-3060/serve.sh 256k` | 262,144 | q4_0 | 2 | 5,200 MiB |
-| `./rtx-3060/serve.sh 512k` | 557,056 | q4_0 | 2 | 3,150 MiB |
-| `./rtx-3060/serve.sh 1m` | 1,048,576 | q4_0 | 2 | 500 MiB |
-
-- `build.sh` clones the branch into `llama.cpp-3060/` and builds `llama-server` for CUDA arch 86, the RTX 3060's. `--arch native` builds for the card in the machine, `--dir` puts the clone elsewhere and `--jobs` sets the compile jobs. It needs git, CMake 3.18 or newer, a C++17 compiler (MSVC with the CUDA toolkit on Windows) and the CUDA toolkit 12.4 or newer. On Windows Git Bash, `build.sh` applies `msvc-fixes.patch` and builds `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh` finds it. My builds took 13 and 25 minutes on about 6 CPU threads, the second a fresh clone from GitHub with the default 24 jobs.
-- `download.sh` gets the 32 GB UD-IQ4_XS into `qwen4/`, checks its sha256, and picks up where it was if you run it again after a dropped connection. If you already have the files from `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir qwen4`, they work as they are. `--uncensored` gets the uncensored model instead, see [below](#uncensored).
-- `serve.sh` finds that build on its own, checks the card, the shards and the RAM, sizes the MoE cache to the VRAM that's free, sends one real request after the start and steps the cache down, then the window, if the card runs out of memory. The cache sizes above are for a card with 11,962 MiB free and nothing else on it. With a monitor on the 3060 there is less free and the cache shrinks by the difference, which costs some speed.
-- `--stock` runs the same preset with every switch off, and with `LLAMA_SERVER` pointing at a stock llama-server it runs stock llama.cpp the same way. `--no-mtp` turns MTP off, and `./rtx-3060/serve.sh --help` lists the rest: `--n-max`, `--cache`, `--threads`, `--no-bs`, `--host`, `--port`, `--model`, and extra llama-server flags after `--`.
-- To run llama-server yourself, the first two lines of `serve.sh`'s log are the switches to source (`source rtx-3060/env.sh short`, or `QWEN4_DRAFT_UB=<ubatch> source rtx-3060/env.sh deep` past 32K) and the full llama-server command.
 
 ## Uncensored
 
@@ -87,7 +101,16 @@ Both on my RTX 3060 on Dec 24, same build and flags:
 | Strata 0.2.40 | 128.4 tok/s | 103.7 tok/s | 83.9 tok/s | 12.8 min |
 | this branch | 170.5 tok/s | 148.3 tok/s | 36.7 tok/s | 24.6 min |
 
+<details>
+<summary>Strata measurement details</summary>
+
 So for chats up to 32K the branch is the faster one here, and for long documents Strata is, 2.3x the branch's decode at 1M deep. On Dec 17, on a machine with an i5-12400F, Strata 0.2.33 rebuilt with its long-context kernels for sm_86, which every release since 0.2.37 builds in, beat the branch at every depth with the same draft list: 179.0 against 164.3 tok/s in one chat, 155.2 against 148.4 at 30K deep, and 97.4 against 35.6 tok/s at 1M deep with the prompt read in 15.1 min against 28.3. The Dec 17 build ran the same on both machines, 164.3 and 163.7 tok/s, while Strata, a newer release here, ran slower at short context and read the 1M prompt faster. Strata computes part of the missed experts on the CPU, and this machine runs the server on about 6 threads of a Zen 2 Threadripper PRO 3945WX against the i5's 12, with RAM reads at 55.9 GB/s against 75.4. Sending all the missed experts over PCIe instead made Strata slower here, 103.8 against 122.5 tok/s, so its CPU matters and the branch's barely does.
+
+- Strata installs with its own script from its releases, and the first launch prepares about 27 GB of its own files from the GGUF.
+- RAM: Strata took 32.3 GiB at 32K and 43.0 GiB at 1M, the branch up to 27.7 and 25.2 GiB.
+- `suffix-draft=0` and `lookup-max-t=0` turn off Strata's other drafters so MTP alone drafts, as in the branch. Strata's replies change from run to run on a 12 GB card, and its log says why: ADAPT_FETCH, on by default below 16 GB, doesn't give bit-for-bit the same text.
+
+</details>
 
 ```bash
 python3 rtx-3060/strata_vocab.py     # writes rtx-3060/draft_vocab_32k.bin
@@ -107,10 +130,6 @@ strata launch --family qwen4-35b-a3b --model ud-iq4_xs \
   --set mtp-draft-vocab=$PWD/rtx-3060/draft_vocab_32k.bin --set kv-resident=16384 \
   --set conversation-spill-mib=0 --set suffix-draft=0 --set lookup-max-t=0
 ```
-
-- Strata installs with its own script from its releases, and the first launch prepares about 27 GB of its own files from the GGUF.
-- RAM: Strata took 32.3 GiB at 32K and 43.0 GiB at 1M, the branch up to 27.7 and 25.2 GiB.
-- `suffix-draft=0` and `lookup-max-t=0` turn off Strata's other drafters so MTP alone drafts, as in the branch. Strata's replies change from run to run on a 12 GB card, and its log says why: ADAPT_FETCH, on by default below 16 GB, doesn't give bit-for-bit the same text.
 
 ## What's in the branch
 
@@ -142,5 +161,5 @@ One chat after each change, Dec 16-17 on master `3f4c934`, 32,768 window, n-max 
 - **System RAM:** 17.4 GB of experts live there in pinned memory. The server took 18.4 GiB after the start, 22.3 and 27.7 GiB after the 32K requests in two starts and 25.2 GiB after the 1M prompt, so 32 GB of RAM is the floor, and `serve.sh` warns below 28,000 MiB available.
 - **The draft side changed.** The MTP head scores only the 32,768 token ids in [`draft_vocab.txt`](draft_vocab.txt) (the first 33 are control ids), counted over wikitext-2 train and 24 MB of llama.cpp sources, never the test prompts. The full model verifies every draft, so a token outside the list costs a rejected draft and never a wrong token.
 - **Text:** greedy replies to the short chat change between server starts even on master, which wrote three different replies in four starts with the same flags, and the branch with every switch off wrote the same three. With MTP off and at n-max 6 the branch wrote master's replies byte for byte in every start, and at n-max 4 its 30K recall answer matched master's word for word, and in the last pair of starts its short-chat reply did too, while two earlier starts wrote a fourth one. The `deep` set isn't text-exact by design, and its 256K answer still matched master's and the Dec 17 build's, and its 512K answer matched the Dec 17 build's but not master's.
-- **Prefill at 32K is the weak spot.** The 32k preset keeps llama.cpp's 512-token batches so the card goes to the MoE cache, and a 30K prompt reads at 694 tok/s (43 s). `./rtx-3060/serve.sh --cache 4200 -- -b 4096 -ub 4096` reads it at 1,500 tok/s (20 s) and then decodes 124.4 tok/s there instead of 148.3, and master's `--moe-cache-fit` (`-ub 8192`) reads it at 1,740 tok/s and decodes 93.4.
+- **Prefill at 32K is the weak spot.** The 32k preset keeps llama.cpp's 512-token batches so the card goes to the MoE cache, and a 30K prompt reads at 694 tok/s (43 s). `./rtx-3060/serve.sh --fast-prefill` (on a card with 11,962 MiB free, the same as `--cache 4200 -- -b 4096 -ub 4096`; less free VRAM shrinks its base cache like the other presets) reads it at 1,500 tok/s (20 s) and then decodes 124.4 tok/s there instead of 148.3, and master's `--moe-cache-fit` (`-ub 8192`) reads it at 1,740 tok/s and decodes 93.4.
 - Tested on my RTX 3060 12GB only. The other switches in the branch are experiments I measured and dropped, all off unless set.
