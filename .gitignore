@@ -1,6 +1,7 @@
 qwen4/
 qwen4-uncensored/
 *.log
+*.jsonl
 __pycache__/
 llama.cpp/
 llama.cpp-3060/

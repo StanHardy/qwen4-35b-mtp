@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """Deep-window speed probe for a live llama-server running Qwen4-35B-A3B.
 
-probe.py times a short chat. depth.py fills the window first: exactly <depth> tokens of real source code as the
-prompt, then 256 tokens out, greedy, every token clocked as it streams in. It prints the time to the first token,
-the prefill and decode speed from the server's own timings, and with MTP on, how many drafted tokens were accepted.
-It's the request behind deep-window depth measurements.
+probe.py times a short chat. depth.py fills the window first: exactly <depth>
+tokens of real source code as the prompt, then 256 tokens out, greedy, every
+token clocked as it streams in. It prints the time to the first token, the
+prefill and decode speed from the server's own timings, and with MTP on, how
+many drafted tokens were accepted. It's the request behind deep-window depth
+measurements.
 
-The prompt is llama.cpp's source tree, tokenized by the server: --corpus PATH, or else the tree that LLAMA_SERVER or
-the llama-server on your PATH was built in (including llama.cpp-3060 and Windows build/bin/Release), or ./llama.cpp-3060,
-./llama.cpp, ../llama.cpp-3060, ../llama.cpp, ~/llama.cpp. Check out the llama.cpp tag a measurement was run on to send
-the same tokens. Each depth is one request with the prompt cache off, since each depth is a prefix of the next and a
-cache hit would fake the prefill. Run it against `./rtx-3060/serve.sh --no-mtp` and `./rtx-3060/serve.sh` with the same
-window, as with probe.py. A 1M-deep prompt can take an hour to prefill.
+The prompt is llama.cpp's source tree, tokenized by the server: --corpus PATH,
+or else the tree that LLAMA_SERVER or the llama-server on your PATH was built
+in (including llama.cpp-3060 and Windows build/bin/Release), or ./llama.cpp-3060,
+./llama.cpp, ../llama.cpp-3060, ../llama.cpp, ~/llama.cpp. Check out the
+llama.cpp tag a measurement was run on to send the same tokens. Each depth is
+one request with the prompt cache off, since each depth is a prefix of the next
+and a cache hit would fake the prefill. Run it against `./rtx-3060/serve.sh
+--no-mtp` and `./rtx-3060/serve.sh` with the same window, as with probe.py. A
+1M-deep prompt can take an hour to prefill.
 
 Usage:
     python3 depth.py 131072                                # http://127.0.0.1:8080
-    python3 depth.py 1024 32768 131072 --out depth.jsonl   # plus one JSON line per depth
+    python3 depth.py 1024 32768 131072 --out depth.jsonl --label mtp
     python3 depth.py http://127.0.0.1:8090 262144 --corpus ~/src/llama.cpp
+
+Options:
+    --corpus PATH   the llama.cpp source tree to tokenize (see above)
+    --out FILE      append one JSON line per depth to FILE
+    --label NAME    label stored in each JSON line
 """
 import glob
 import json
@@ -35,6 +45,10 @@ PATTERNS = ["src/*.cpp", "src/*.h", "ggml/src/*.c", "ggml/src/*.cpp", "ggml/src/
             "ggml/src/ggml-cpu/*.cpp", "ggml/src/ggml-vulkan/*.cpp", "ggml/src/ggml-sycl/*.cpp",
             "ggml/src/ggml-metal/*.m", "ggml/src/ggml-metal/*.metal", "tests/*.cpp", "tools/*/*.cpp",
             "examples/*/*.cpp", "vendor/*/*.hpp", "vendor/*/*.h"]
+
+
+class StreamError(RuntimeError):
+    pass
 
 
 def call(url, body=None, timeout=10800):
@@ -100,12 +114,19 @@ def corpus_tokens(url, root, need):
     return toks
 
 
+def window_error(deepest, n_ctx):
+    if n_ctx and deepest + N_OUT > n_ctx:
+        return (f"depth.py: {deepest:,} deep plus {N_OUT} tokens out doesn't fit the server's "
+                f"window of {n_ctx:,}, start it with a bigger --ctx or go {n_ctx - N_OUT:,} deep at most")
+    return None
+
+
 def run(url, depth, toks):
     body = {"prompt": toks[:depth], "n_predict": N_OUT, "ignore_eos": True, "temperature": 0,
             "cache_prompt": False, "stream": True}
     t0 = time.perf_counter()
     first = last = None
-    chunks, final = 0, {}
+    chunks, final = 0, None
     with call(url + "/completion", body) as r:
         for raw in r:
             line = raw.decode(errors="ignore").strip()
@@ -120,7 +141,11 @@ def run(url, depth, toks):
             if d.get("stop"):
                 final = d
                 break
-    t = final.get("timings", {})
+    if final is None:
+        raise StreamError("stream ended without a stop chunk")
+    if "timings" not in final:
+        raise StreamError("the stop chunk has no timings")
+    t = final["timings"]
     n = final.get("tokens_predicted") or t.get("predicted_n") or chunks
     return {
         "depth": depth, "prompt_n": t.get("prompt_n"), "n_out": n,
@@ -159,7 +184,13 @@ def main():
             sys.exit(f"depth.py: unknown argument {a} (see --help)")
     if not depths:
         sys.exit("depth.py: give at least one depth in tokens, like: python3 depth.py 131072 (see --help)")
+    if any(d <= 0 for d in depths):
+        sys.exit("depth.py: depths must be at least 1 token, like 131072 (see --help)")
     url, corpus, out, label = url.rstrip("/"), opts["--corpus"], opts["--out"], opts["--label"]
+    if out:
+        parent = os.path.dirname(os.path.abspath(out))
+        if not os.path.isdir(parent):
+            sys.exit(f"depth.py: output folder {parent} doesn't exist")
 
     try:
         props = json.load(call(url + "/props", timeout=10))
@@ -168,9 +199,9 @@ def main():
     build = props.get("build_info", "unknown build")
     n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
     deepest = max(depths)
-    if n_ctx and deepest + N_OUT > n_ctx:
-        sys.exit(f"depth.py: {deepest:,} deep plus {N_OUT} tokens out doesn't fit the server's window of {n_ctx:,}, "
-                 f"start it with a bigger --ctx or go {n_ctx - 512:,} deep at most")
+    err = window_error(deepest, n_ctx)
+    if err:
+        sys.exit(err)
     root = find_corpus(corpus)
     rev = git_rev(root)
 
@@ -184,6 +215,8 @@ def main():
                 r = run(url, d, toks)
             except urllib.error.HTTPError as e:
                 sys.exit(f"\ndepth.py: the server answered {e.code}: {e.read().decode(errors='ignore')[:300]}")
+            except (StreamError, urllib.error.URLError, OSError) as e:
+                sys.exit(f"\ndepth.py: {e}")
             acc = (f", drafts accepted {r['draft_n_accepted']}/{r['draft_n']} ({r['draft_n_accepted'] / r['draft_n']:.0%})"
                    if r["draft_n"] else ", no drafts (MTP off)")
             clock = f" (client {r['decode_tok_s_client']})" if r["decode_tok_s_client"] else ""
