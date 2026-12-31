@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $JOBS in ''|*[!0-9]*) die "--jobs takes a whole number" ;; esac
+case $JOBS in 0|''|*[!0-9]*) die "--jobs takes a whole number of at least 1" ;; esac
 
 # Windows/MSVC: the pinned commit has two CUDA template expressions that MSVC rejects, msvc-fixes.patch has the fixes
 USE_PATCH=0
@@ -69,8 +69,12 @@ FETCH=$BRANCH
 if [ -d "$DIR/.git" ]; then
   if [ -n "$(git -C "$DIR" status --porcelain --untracked-files=no)" ]; then
     # only the MSVC patch from an earlier run may be there: undo it, the checkout and patch step below put it back
-    [ "$USE_PATCH" = 1 ] && git -C "$DIR" apply -R --check "$PATCH" 2>/dev/null || die "$DIR has local changes, commit or stash them first"
-    git -C "$DIR" apply -R "$PATCH" || die "can't undo $PATCH in $DIR"
+    if [ "$USE_PATCH" = 1 ] && git -C "$DIR" apply -R --check "$PATCH" 2>/dev/null; then
+      git -C "$DIR" apply -R "$PATCH" || die "can't undo $PATCH in $DIR"
+      [ -z "$(git -C "$DIR" status --porcelain --untracked-files=no)" ] || die "$DIR has local changes, commit or stash them first"
+    else
+      die "$DIR has local changes, commit or stash them first"
+    fi
   fi
   say "fetch   $REPO ($FETCH) into $DIR"
   git -C "$DIR" fetch -q "$REPO" "$FETCH" || die "git fetch failed"
@@ -111,5 +115,5 @@ SRV=$DIR/build/bin/llama-server
 "$SRV" --help 2>&1 | grep -q 'draft-mtp' || die "$SRV has no draft-mtp, this isn't the right tree"
 say ""
 say "built   $SRV"
-say "next    hf download unsloth/Qwen4-35B-A3B-GGUF --include \"UD-IQ4_XS/*\" --local-dir qwen4"
+say "next    ./rtx-3060/download.sh"
 say "        ./rtx-3060/serve.sh"
