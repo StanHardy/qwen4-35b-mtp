@@ -1,3 +1,4 @@
+import json
 import os
 import stat
 import shutil
@@ -55,8 +56,81 @@ class DoctorTest(unittest.TestCase):
         r = subprocess.run([BASH, str(DOCTOR), "--help"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
         self.assertIn("doctor.sh", r.stdout)
+        self.assertIn("--json", r.stdout)
         self.assertNotIn("set -u", r.stdout)
         self.assertNotIn("pipefail", r.stdout)
+
+    def test_json_all_good(self):
+        self.make_stubs()
+        r = self.run_doctor("--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("ok    ", r.stdout)
+        data = json.loads(r.stdout)
+        self.assertIs(data["ok"], True)
+        self.assertEqual((data["ok_count"], data["warn_count"], data["note_count"], data["fail_count"]),
+                         (9, 0, 0, 0))
+        self.assertEqual([c["name"] for c in data["checks"]],
+                         ["git", "curl", "python", "cmake", "nvcc", "compiler", "gpu", "ram", "disk"])
+        self.assertTrue(all(c["status"] == "ok" for c in data["checks"]))
+        checks = {c["name"]: c["message"] for c in data["checks"]}
+        for text in ("git: ", "curl: ", "python: python3 3.11", "cmake: 3.28.1", "nvcc: 12.4",
+                     "C++ compiler", "GPU: NVIDIA GeForce RTX 3060, 12000 MiB", "RAM:", "disk:"):
+            self.assertTrue(any(text in msg for msg in checks.values()), text)
+
+    def test_json_low_vram_fails(self):
+        self.make_stubs({"nvidia-smi": "#!/bin/sh\necho 'NVIDIA GeForce RTX 3060, 12288, 8000'\n"})
+        r = self.run_doctor("--json")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertIs(data["ok"], False)
+        self.assertEqual((data["ok_count"], data["warn_count"], data["note_count"], data["fail_count"]),
+                         (8, 0, 0, 1))
+        gpu = next(c for c in data["checks"] if c["name"] == "gpu")
+        self.assertEqual(gpu["status"], "fail")
+        self.assertIn("8000 MiB free of 12288 MiB", gpu["message"])
+        self.assertNotIn("fail  GPU", r.stdout)
+
+    def test_json_low_ram_warning(self):
+        self.meminfo.write_text("MemAvailable:   16000000 kB\n")
+        self.make_stubs()
+        r = self.run_doctor("--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertIs(data["ok"], True)
+        self.assertEqual((data["ok_count"], data["warn_count"], data["note_count"], data["fail_count"]),
+                         (8, 1, 0, 0))
+        ram = next(c for c in data["checks"] if c["name"] == "ram")
+        self.assertEqual(ram["status"], "warn")
+        self.assertIn("15625 MiB available", ram["message"])
+
+    def test_json_missing_meminfo_note(self):
+        self.make_stubs()
+        r = self.run_doctor("--json", env={"QWEN4_DOCTOR_MEMINFO": str(self.root / "missing-meminfo")})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["note_count"], 1)
+        self.assertEqual((data["ok_count"], data["warn_count"], data["fail_count"]), (8, 0, 0))
+        ram = next(c for c in data["checks"] if c["name"] == "ram")
+        self.assertEqual(ram["status"], "note")
+        self.assertIn("RAM skipped:", ram["message"])
+
+    def test_json_escapes_quotes_and_backslashes(self):
+        self.make_stubs({"nvidia-smi": "#!/bin/sh\nprintf '%s\\n' "
+                                       + repr('NVIDIA "RTX" \\3060, 12288, N/A') + "\n"})
+        r = self.run_doctor("--json")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        gpu = next(c for c in data["checks"] if c["name"] == "gpu")
+        self.assertEqual(gpu["status"], "fail")
+        self.assertIn('NVIDIA "RTX"', gpu["message"])
+        self.assertIn("\\", gpu["message"])
+        self.assertIn("no usable VRAM numbers", gpu["message"])
+
+    def test_json_unknown_arg_still_exits_two(self):
+        self.make_stubs()
+        r = self.run_doctor("--json", "--bogus")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown argument", r.stderr)
 
     def test_all_good(self):
         self.make_stubs()

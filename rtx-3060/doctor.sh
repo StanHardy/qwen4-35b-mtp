@@ -2,6 +2,7 @@
 # doctor.sh: check this machine for the RTX 3060 Qwen4-35B-A3B recipe before a build or download.
 #
 #   ./rtx-3060/doctor.sh          check tools, GPU, VRAM, RAM and disk
+#   ./rtx-3060/doctor.sh --json   same checks, one JSON object on stdout (exit 1 if any fail)
 #   ./rtx-3060/doctor.sh --help   show this help
 #
 # It checks git, curl, Python 3, CMake 3.18+, nvcc (CUDA 12.4+), a C++17 compiler, nvidia-smi with at least
@@ -10,11 +11,39 @@
 # It exits 0 when no check fails, 1 otherwise, and never loads a model or needs a GPU for --help.
 set -u -o pipefail
 
-PASS=0 WARN=0 FAIL=0
-ok()   { PASS=$((PASS + 1)); printf 'ok    %s\n' "$*"; }
-warn() { WARN=$((WARN + 1)); printf 'warn  %s\n' "$*"; }
-fail() { FAIL=$((FAIL + 1)); printf 'fail  %s\n' "$*"; }
-note() { printf 'note  %s\n' "$*"; }
+PASS=0 WARN=0 FAIL=0 NOTE=0
+JSON=0
+CHECKS=''
+
+json_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/\\r}
+  s=${s//$'\n'/\\n}
+  printf '%s' "$s"
+}
+
+record() { # STATUS NAME MESSAGE
+  local status=$1 name=$2 message=$3 pad item
+  case $status in
+    ok)   PASS=$((PASS + 1)); pad='ok    ' ;;
+    warn) WARN=$((WARN + 1)); pad='warn  ' ;;
+    fail) FAIL=$((FAIL + 1)); pad='fail  ' ;;
+    note) NOTE=$((NOTE + 1)); pad='note  ' ;;
+  esac
+  if [ "$JSON" = 1 ]; then
+    item="{\"name\":\"$(json_escape "$name")\",\"status\":\"$status\",\"message\":\"$(json_escape "$message")\"}"
+    if [ -n "$CHECKS" ]; then CHECKS="$CHECKS,$item"; else CHECKS=$item; fi
+  else
+    printf '%s%s\n' "$pad" "$message"
+  fi
+}
+ok()   { record ok "$1" "$2"; }
+warn() { record warn "$1" "$2"; }
+fail() { record fail "$1" "$2"; }
+note() { record note "$1" "$2"; }
 
 trim() {
   local s=$1
@@ -45,9 +74,11 @@ ver_ge() {
 
 while [ $# -gt 0 ]; do
   case $1 in
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --json) JSON=1 ;;
+    -h|--help) sed -n '2,/^set -u -o pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) printf 'doctor.sh: unknown argument: %s (see ./rtx-3060/doctor.sh --help)\n' "$1" >&2; exit 2 ;;
   esac
+  shift
 done
 
 case ${BASH_SOURCE[0]} in
@@ -60,14 +91,14 @@ case ${OSTYPE:-} in msys*|cygwin*|win32*) WINDOWS=1 ;; esac
 
 # git and curl
 if command -v git >/dev/null 2>&1; then
-  ok "git: $(command -v git)"
+  ok git "git: $(command -v git)"
 else
-  fail "git not found: install git and put it on PATH"
+  fail git "git not found: install git and put it on PATH"
 fi
 if command -v curl >/dev/null 2>&1; then
-  ok "curl: $(command -v curl)"
+  ok curl "curl: $(command -v curl)"
 else
-  fail "curl not found: install curl and put it on PATH"
+  fail curl "curl not found: install curl and put it on PATH"
 fi
 
 # Python 3: python3 or python
@@ -85,11 +116,11 @@ for p in python3 python; do
   fi
 done
 if [ -n "$PY" ]; then
-  ok "python: $PY $PY_VER"
+  ok python "python: $PY $PY_VER"
 elif [ -n "$PY_SEEN" ]; then
-  fail "Python 3 not found ($PY_SEEN): install Python 3 and put python3 or python on PATH"
+  fail python "Python 3 not found ($PY_SEEN): install Python 3 and put python3 or python on PATH"
 else
-  fail "Python 3 not found: install Python 3 and put python3 or python on PATH"
+  fail python "Python 3 not found: install Python 3 and put python3 or python on PATH"
 fi
 
 # CMake 3.18 or newer
@@ -99,15 +130,15 @@ if command -v cmake >/dev/null 2>&1; then
   if [[ $first =~ version\ ([0-9]+(\.[0-9]+)+) ]]; then
     v=${BASH_REMATCH[1]}
     if ver_ge "$v" 3.18; then
-      ok "cmake: $v"
+      ok cmake "cmake: $v"
     else
-      fail "cmake $v is too old: need 3.18 or newer (pip install -U cmake works)"
+      fail cmake "cmake $v is too old: need 3.18 or newer (pip install -U cmake works)"
     fi
   else
-    fail "cmake: can't read its version ($first): need 3.18 or newer"
+    fail cmake "cmake: can't read its version ($first): need 3.18 or newer"
   fi
 else
-  fail "cmake not found: install CMake 3.18 or newer (pip install cmake works)"
+  fail cmake "cmake not found: install CMake 3.18 or newer (pip install cmake works)"
 fi
 
 # nvcc: PATH first, then the usual CUDA folders like build.sh
@@ -120,18 +151,18 @@ else
   done
 fi
 if [ -z "$NVCC" ]; then
-  fail "nvcc not found: install the CUDA toolkit 12.4 or newer, or add its bin folder to PATH"
+  fail nvcc "nvcc not found: install the CUDA toolkit 12.4 or newer, or add its bin folder to PATH"
 else
   out=$("$NVCC" --version 2>&1 || true)
   if [[ $out =~ release\ ([0-9]+)\.([0-9]+) ]]; then
     v="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
     if ver_ge "$v" 12.4; then
-      ok "nvcc: $v ($NVCC)"
+      ok nvcc "nvcc: $v ($NVCC)"
     else
-      fail "nvcc $v is too old: the branch needs CUDA 12.4 or newer ($NVCC)"
+      fail nvcc "nvcc $v is too old: the branch needs CUDA 12.4 or newer ($NVCC)"
     fi
   else
-    fail "nvcc: can't read its release from $NVCC --version (need CUDA 12.4 or newer)"
+    fail nvcc "nvcc: can't read its release from $NVCC --version (need CUDA 12.4 or newer)"
   fi
 fi
 
@@ -141,7 +172,7 @@ for c in c++ g++ clang++ cl cl.exe; do
   if command -v "$c" >/dev/null 2>&1; then CXX=$c; break; fi
 done
 if [ -n "$CXX" ]; then
-  ok "C++ compiler: $CXX ($(command -v "$CXX"))"
+  ok compiler "C++ compiler: $CXX ($(command -v "$CXX"))"
 else
   VS=''
   check_vswhere() {
@@ -160,35 +191,35 @@ else
     done
   fi
   if [ -n "$VS" ]; then
-    ok "C++ compiler: MSVC (Visual Studio Build Tools found by vswhere; CMake finds it, cl is just not on PATH)"
+    ok compiler "C++ compiler: MSVC (Visual Studio Build Tools found by vswhere; CMake finds it, cl is just not on PATH)"
   elif [ "$WINDOWS" = 1 ]; then
-    fail "C++ compiler not found on PATH (c++, g++, clang++, cl): install Visual Studio Build Tools with the C++ workload (CMake finds MSVC via vswhere even when cl is not on PATH), or install MinGW g++"
+    fail compiler "C++ compiler not found on PATH (c++, g++, clang++, cl): install Visual Studio Build Tools with the C++ workload (CMake finds MSVC via vswhere even when cl is not on PATH), or install MinGW g++"
   else
-    fail "C++ compiler not found on PATH (c++, g++, clang++, cl): install a C++17 compiler (build-essential, Xcode command line tools, or your distro's g++)"
+    fail compiler "C++ compiler not found on PATH (c++, g++, clang++, cl): install a C++17 compiler (build-essential, Xcode command line tools, or your distro's g++)"
   fi
 fi
 
 # GPU and free VRAM
 if ! command -v nvidia-smi >/dev/null 2>&1; then
-  fail "nvidia-smi not found: install the NVIDIA driver and put nvidia-smi on PATH"
+  fail gpu "nvidia-smi not found: install the NVIDIA driver and put nvidia-smi on PATH"
 else
   out=$(nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null || true)
   first=${out%%$'\n'*}
   if [ -z "$out" ] || [ -z "$first" ]; then
-    fail "nvidia-smi sees no GPU: check the NVIDIA driver (nvidia-smi shows what holds the card)"
+    fail gpu "nvidia-smi sees no GPU: check the NVIDIA driver (nvidia-smi shows what holds the card)"
   else
     IFS=, read -r gname gtotal gfree _ <<< "$first"
     gname=$(trim "$gname")
     gtotal=${gtotal// /}
     gfree=${gfree// /}
     if ! [[ $gfree =~ ^[0-9]+$ ]] || ! [[ $gtotal =~ ^[0-9]+$ ]]; then
-      fail "nvidia-smi gave no usable VRAM numbers: $first"
+      fail gpu "nvidia-smi gave no usable VRAM numbers: $first"
     elif [ "$gfree" -lt 9000 ]; then
-      fail "GPU: $gname, $gfree MiB free of $gtotal MiB: the presets need about 11,500 MiB; close what holds the card (nvidia-smi shows it)"
+      fail gpu "GPU: $gname, $gfree MiB free of $gtotal MiB: the presets need about 11,500 MiB; close what holds the card (nvidia-smi shows it)"
     elif [ "$gfree" -lt 11500 ]; then
-      warn "GPU: $gname, $gfree MiB free of $gtotal MiB: below the 11,500 MiB the presets want; serve.sh shrinks the MoE cache and speed drops (a monitor on the card also takes VRAM)"
+      warn gpu "GPU: $gname, $gfree MiB free of $gtotal MiB: below the 11,500 MiB the presets want; serve.sh shrinks the MoE cache and speed drops (a monitor on the card also takes VRAM)"
     else
-      ok "GPU: $gname, $gfree MiB free of $gtotal MiB"
+      ok gpu "GPU: $gname, $gfree MiB free of $gtotal MiB"
     fi
   fi
 fi
@@ -221,14 +252,14 @@ fi
 if [[ ${MEM_KB:-} =~ ^[0-9]+$ ]]; then
   MEM_MIB=$((MEM_KB / 1024))
   if [ "$MEM_MIB" -lt 28000 ]; then
-    warn "RAM: $MEM_MIB MiB available: below 28,000 MiB; the server takes about 19 GB after the start and up to 28 GB after long prompts (32 GB is the floor)"
+    warn ram "RAM: $MEM_MIB MiB available: below 28,000 MiB; the server takes about 19 GB after the start and up to 28 GB after long prompts (32 GB is the floor)"
   else
-    ok "RAM: $MEM_MIB MiB available"
+    ok ram "RAM: $MEM_MIB MiB available"
   fi
 elif [ "$MEM_READ" = 1 ]; then
-  note "RAM skipped: no MemAvailable line in $MEMINFO (32 GB RAM is the floor)"
+  note ram "RAM skipped: no MemAvailable line in $MEMINFO (32 GB RAM is the floor)"
 else
-  note "RAM skipped: $MEMINFO is not readable (on Windows check 32 GB RAM yourself; the server needs 32 GB)"
+  note ram "RAM skipped: $MEMINFO is not readable (on Windows check 32 GB RAM yourself; the server needs 32 GB)"
 fi
 
 # Free disk at the repo root: about 32 GB for the official model, 52.6 GB with the uncensored model too.
@@ -242,19 +273,26 @@ if command -v df >/dev/null 2>&1; then
     if [ "$line_no" = 2 ]; then FREE_KB=$avail; break; fi
   done <<< "$df_out"
   if ! [[ ${FREE_KB:-} =~ ^[0-9]+$ ]]; then
-    fail "disk: can't read free space at $ROOT (df -Pk failed)"
+    fail disk "disk: can't read free space at $ROOT (df -Pk failed)"
   else
     FREE_GB=$((FREE_KB * 1024 / 1000000000))
     if [ "$FREE_KB" -lt "$NEED_KB" ]; then
-      fail "disk: ${FREE_GB} GB free at $ROOT: need about 32 GB for the official model plus space for the llama.cpp build (52.6 GB with the uncensored model too)"
+      fail disk "disk: ${FREE_GB} GB free at $ROOT: need about 32 GB for the official model plus space for the llama.cpp build (52.6 GB with the uncensored model too)"
     else
-      ok "disk: ${FREE_GB} GB free at $ROOT (official model needs about 32 GB; both models need 52.6 GB)"
+      ok disk "disk: ${FREE_GB} GB free at $ROOT (official model needs about 32 GB; both models need 52.6 GB)"
     fi
   fi
 else
-  fail "df not found: check free disk at $ROOT yourself (need about 32 GB; 52.6 GB with the uncensored model too)"
+  fail disk "df not found: check free disk at $ROOT yourself (need about 32 GB; 52.6 GB with the uncensored model too)"
 fi
 
+if [ "$JSON" = 1 ]; then
+  if [ "$FAIL" -gt 0 ]; then OK=false; else OK=true; fi
+  printf '{"ok":%s,"ok_count":%d,"warn_count":%d,"note_count":%d,"fail_count":%d,"checks":[%s]}\n' \
+    "$OK" "$PASS" "$WARN" "$NOTE" "$FAIL" "$CHECKS"
+  if [ "$FAIL" -gt 0 ]; then exit 1; fi
+  exit 0
+fi
 printf '\n%d ok, %d warning(s), %d failed\n' "$PASS" "$WARN" "$FAIL"
 if [ "$FAIL" -gt 0 ]; then
   printf 'doctor.sh: fix the failed checks above, then run ./rtx-3060/doctor.sh again\n' >&2
