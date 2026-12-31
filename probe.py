@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Speed probe for a live llama-server running Qwen4-35B-A3B.
 
-It sends the request behind every number in the README (the is_prime chat, greedy, 512 tokens out) and reads the
-server's own timings: decode tok/s, and with MTP on, how many drafted tokens the model accepted. Run it once against
-`./rtx-3060/serve.sh --no-mtp` and once against `./rtx-3060/serve.sh`, same card, same window, nothing else changed. The paired
-difference is the number worth sharing.
+It sends the request behind the speed table (the is_prime chat, greedy, 512 tokens out) and reads the server's own
+timings: decode tok/s, and with MTP on, how many drafted tokens the model accepted. Run it once against
+`./rtx-3060/serve.sh --no-mtp` and once against `./rtx-3060/serve.sh`, same card, same window, nothing else changed.
+The paired difference is the number worth sharing.
 
 Usage:
     python3 probe.py                              # http://127.0.0.1:8080, one warmup and 3 runs
     python3 probe.py http://127.0.0.1:8090 --runs 5
+
+Arguments:
+    URL             server address (default http://127.0.0.1:8080)
+    --runs N        timed runs after one warmup (default 3)
+    -h, --help      show this help
 """
 import json
 import os
@@ -18,9 +23,12 @@ import statistics
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 PROMPT = "Write a Python function is_prime(n), then say in one sentence how it works."
+DEFAULT_URL = "http://127.0.0.1:8080"
+DEFAULT_RUNS = 3
 
 
 def call(url, body=None, timeout=900):
@@ -30,9 +38,72 @@ def call(url, body=None, timeout=900):
         return json.loads(r.read())
 
 
+def parse_args(argv):
+    """Command line: optional URL, optional --runs N. Exits with a message on bad input."""
+    url, runs, seen_url = DEFAULT_URL, DEFAULT_RUNS, False
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a == "--runs":
+            if not args:
+                sys.exit("probe.py: --runs needs a number (see --help)")
+            value = args.pop(0)
+            try:
+                runs = int(value)
+            except ValueError:
+                runs = 0
+            if runs < 1:
+                sys.exit(f"probe.py: --runs takes a whole number of at least 1, not {value!r} (see --help)")
+        elif a.startswith("-"):
+            sys.exit(f"probe.py: unknown argument {a} (see --help)")
+        elif not a.startswith(("http://", "https://")):
+            sys.exit(f"probe.py: not an http(s) URL: {a} (see --help)")
+        elif seen_url:
+            sys.exit(f"probe.py: only one URL, got {a!r} (see --help)")
+        else:
+            url, seen_url = a, True
+    return url, runs
+
+
+def is_local(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1") or host.startswith("127.")
+
+
+def local_server_candidates(here=None):
+    """Existing llama-server paths to ask for --list-devices, in preference order."""
+    here = os.path.dirname(os.path.abspath(__file__)) if here is None else here
+    raw = [os.environ.get("LLAMA_SERVER"), shutil.which("llama-server")]
+    for tree in ("llama.cpp-3060", "llama.cpp"):
+        base = os.path.join(here, tree, "build", "bin")
+        raw += [os.path.join(base, "llama-server"),
+                os.path.join(base, "Release", "llama-server.exe"),
+                os.path.join(base, "llama-server.exe")]
+    out = []
+    for path in raw:
+        if path and os.path.isfile(path) and path not in out:
+            out.append(path)
+    return out
+
+
+def request_timings(url, body):
+    """POST a chat request and return the server's timings, or exit with a clear message."""
+    try:
+        reply = call(url, body)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="ignore")[:300]
+        sys.exit(f"probe.py: the server answered {e.code}: {detail}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        sys.exit(f"probe.py: request to {url} failed: {e}")
+    timings = reply.get("timings") if isinstance(reply, dict) else None
+    if not isinstance(timings, dict):
+        sys.exit("probe.py: the server reply has no timings")
+    return timings
+
+
 def gpu_name(url):
     """the GPU behind a local server: nvidia-smi, else the first device llama-server lists"""
-    if not any(h in url for h in ("127.0.0.1", "localhost", "[::1]")):
+    if not is_local(url):
         return None
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
@@ -41,11 +112,7 @@ def gpu_name(url):
             return out.splitlines()[0]
     except (OSError, subprocess.SubprocessError):
         pass
-    here = os.path.dirname(os.path.abspath(__file__))
-    for srv in (os.environ.get("LLAMA_SERVER"), shutil.which("llama-server"),
-                os.path.join(here, "llama.cpp", "build", "bin", "llama-server")):
-        if not srv or not os.path.isfile(srv):
-            continue
+    for srv in local_server_candidates():
         try:
             r = subprocess.run([srv, "--list-devices"], capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.SubprocessError):
@@ -58,31 +125,26 @@ def gpu_name(url):
 
 
 def main():
-    args, url, runs = sys.argv[1:], "http://127.0.0.1:8080", 3
-    while args:
-        a = args.pop(0)
-        if a == "--runs":
-            runs = int(args.pop(0))
-        elif a in ("-h", "--help"):
-            print(__doc__.strip())
-            return
-        else:
-            url = a
+    argv = sys.argv[1:]
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return
+    url, runs = parse_args(argv)
     url = url.rstrip("/")
 
     try:
         props = call(url + "/props", timeout=10)
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, OSError, ValueError) as e:
         sys.exit(f"probe.py: no llama-server at {url} ({e}). Start one with ./rtx-3060/serve.sh first.")
     build = props.get("build_info", "unknown build")
     body = {"messages": [{"role": "user", "content": PROMPT}], "max_tokens": 512,
             "temperature": 0, "top_k": 1, "stream": False}
 
     print(f"server  {url}, llama.cpp {build}")
-    call(url + "/v1/chat/completions", dict(body, max_tokens=32))          # warmup
+    request_timings(url + "/v1/chat/completions", dict(body, max_tokens=32))          # warmup
     speeds, drafted, accepted = [], 0, 0
     for i in range(1, runs + 1):
-        t = call(url + "/v1/chat/completions", body)["timings"]
+        t = request_timings(url + "/v1/chat/completions", body)
         speeds.append(t["predicted_per_second"])
         dn, da = t.get("draft_n") or 0, t.get("draft_n_accepted") or 0
         drafted, accepted = drafted + dn, accepted + da
