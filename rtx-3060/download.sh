@@ -20,8 +20,8 @@ else
   size() {
     if [ ! -e "$1" ]; then echo 0; return 0; fi
     local n
-    n=$(wc -c < "$1" 2>/dev/null)
-    echo "${n// /}"
+    n=$(wc -c < "$1" 2>/dev/null | tr -d ' ')
+    case $n in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
   }
 fi
 

@@ -34,7 +34,8 @@ class ProbeTest(unittest.TestCase):
         for url in ("http://127.0.0.1:8080", "http://localhost:8080",
                     "http://[::1]:8080", "http://127.0.0.2:8080"):
             self.assertTrue(probe.is_local(url), url)
-        for url in ("http://localhost.example.com:8080", "http://192.168.1.5:8080"):
+        for url in ("http://localhost.example.com:8080", "http://127.example.com:8080",
+                    "http://192.168.1.5:8080"):
             self.assertFalse(probe.is_local(url), url)
 
     def test_local_server_candidates_find_release_exe(self):
@@ -67,7 +68,13 @@ class ProbeTest(unittest.TestCase):
         self.assertIn("no timings", str(cm.exception))
 
         with mock.patch.object(probe, "call", return_value={"timings": {"predicted_n": 5}}):
-            self.assertEqual(probe.request_timings("http://x", {}), {"predicted_n": 5})
+            with self.assertRaises(SystemExit) as cm:
+                probe.request_timings("http://x", {})
+        self.assertIn("missing predicted_per_second", str(cm.exception))
+
+        timings = {"predicted_n": 5, "predicted_per_second": 42.0}
+        with mock.patch.object(probe, "call", return_value={"timings": timings}):
+            self.assertEqual(probe.request_timings("http://x", {}), timings)
 
     def test_help_exits_zero(self):
         path = Path(probe.__file__).resolve()

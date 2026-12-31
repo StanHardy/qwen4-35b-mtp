@@ -143,9 +143,9 @@ def run(url, depth, toks):
                 break
     if final is None:
         raise StreamError("stream ended without a stop chunk")
-    if "timings" not in final:
+    t = final.get("timings")
+    if not isinstance(t, dict):
         raise StreamError("the stop chunk has no timings")
-    t = final["timings"]
     n = final.get("tokens_predicted") or t.get("predicted_n") or chunks
     return {
         "depth": depth, "prompt_n": t.get("prompt_n"), "n_out": n,
@@ -188,6 +188,8 @@ def main():
         sys.exit("depth.py: depths must be at least 1 token, like 131072 (see --help)")
     url, corpus, out, label = url.rstrip("/"), opts["--corpus"], opts["--out"], opts["--label"]
     if out:
+        if os.path.isdir(out):
+            sys.exit(f"depth.py: --out {out} is a directory, give a file path")
         parent = os.path.dirname(os.path.abspath(out))
         if not os.path.isdir(parent):
             sys.exit(f"depth.py: output folder {parent} doesn't exist")
@@ -226,8 +228,11 @@ def main():
             if out:
                 row = dict(r, time=time.strftime("%Y-%m-%d %H:%M:%S %Z"), url=url, build=build, n_ctx=n_ctx,
                            corpus=root, corpus_rev=rev, label=label)
-                with open(out, "a") as f:
-                    f.write(json.dumps(row) + "\n")
+                try:
+                    with open(out, "a") as f:
+                        f.write(json.dumps(row) + "\n")
+                except OSError as e:
+                    sys.exit(f"\ndepth.py: can't write {out}: {e}")
     except KeyboardInterrupt:
         sys.exit("\nstopped")
 

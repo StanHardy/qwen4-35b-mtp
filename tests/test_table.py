@@ -1,5 +1,7 @@
 import contextlib
 import io
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -108,6 +110,15 @@ class TableTest(unittest.TestCase):
             "| Test GPU | 60.0 | 90.0 | 4 | 0.75 | @tester |"))
         self.assertIn("\\* Test GPU: A test note.", text)
         self.assertNotIn("patched llama.cpp", text)
+
+    def test_write_preserves_readme_mode(self):
+        self.write_synced_readme()
+        self.readme.write_text(self.readme.read_text().replace("| 60.0 |", "| 61.0 |"))
+        os.chmod(self.readme, 0o640)
+        before = stat.S_IMODE(os.stat(self.readme).st_mode)
+        code, _, _ = self.call_main([])
+        self.assertEqual(code, 0)
+        self.assertEqual(stat.S_IMODE(os.stat(self.readme).st_mode), before)
 
     def test_write_mode_updates_readme_without_leftovers(self):
         self.write_synced_readme()

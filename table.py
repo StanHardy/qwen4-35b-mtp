@@ -82,9 +82,18 @@ def split_readme(readme):
 def write_readme(text):
     tmp = None
     try:
+        try:
+            mode = os.stat(README).st_mode & 0o777
+        except OSError:
+            mode = None
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=ROOT, delete=False) as fh:
             tmp = fh.name
             fh.write(text)
+        if mode is not None:
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
         os.replace(tmp, README)
         tmp = None
     except OSError as e:
@@ -105,7 +114,7 @@ def main(argv=None):
     for path in sorted((ROOT / "cards").glob("*.md")):
         try:
             rows.append(load(path))
-        except ValueError as e:
+        except (ValueError, OSError) as e:
             print(f"cards/{path.name}: {e}", file=sys.stderr)
             bad += 1
     if bad:

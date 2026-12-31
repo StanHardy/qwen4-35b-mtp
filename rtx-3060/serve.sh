@@ -12,7 +12,7 @@
 # Options: --uncensored, --stock, --no-mtp, --n-max N, --threads N (default min(nproc, 8)), --no-bs, --cache MIB (the MoE cache on
 #          the card, sized to the free VRAM by default), --host H (default 127.0.0.1), --port N (default 8080),
 #          --model PATH (a quant's folder or its first .gguf shard), -- <more llama-server args>
-# Env: LLAMA_SERVER (default ./llama.cpp-3060/build/bin/llama-server; Release/llama-server.exe on Windows),
+# Env: LLAMA_SERVER (default ./llama.cpp-3060/build/bin/llama-server, or the .exe under build/bin/Release on Windows),
 #      QWEN4_MODEL (same as --model), QWEN4_LOG_DIR (default ~/.cache/qwen4-35b-mtp)
 #
 # The presets are measured on a headless RTX 3060 12 GB with 11,962 MiB free. With a monitor on the card there is less
@@ -237,7 +237,7 @@ try() {
 say "engine  $SRV${VER:+ ($VER)}"
 say "gpu     $GPU_NAME, $(num "$FREE") MiB free"
 say "model   $MODEL"
-say "mode    $([ "$STOCK" = 1 ] && echo "stock (every switch off)" || echo "patched (rtx-3060/env.sh$([ -n "$DRAFT_UB" ] && echo " deep"))")"
+say "mode    $([ "$STOCK" = 1 ] && echo "stock (every switch off)" || echo "patched (rtx-3060/env.sh $([ -n "$DRAFT_UB" ] && echo deep || echo short))") "
 while :; do
   say "start   window $(num "$CTX"), $KV cache, MoE cache $(num "$CACHE") MiB, MTP $([ "$MTP" = 1 ] && echo "on (n-max $NMAX)" || echo off), $THREADS threads$([ ${#EXTRA[@]} -gt 0 ] && echo ", extra: ${EXTRA[*]}")"
   try; rc=$?

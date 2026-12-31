@@ -107,6 +107,11 @@ class StreamAndCliTest(unittest.TestCase):
             self.run_depth([b'data: {"content": "x"}\n', b'data: {"stop": true}\n'])
         self.assertIn("no timings", str(cm.exception))
 
+    def test_run_with_null_timings_raises(self):
+        with self.assertRaises(depth.StreamError) as cm:
+            self.run_depth([b'data: {"content": "x"}\n', b'data: {"stop": true, "timings": null}\n'])
+        self.assertIn("no timings", str(cm.exception))
+
     def test_run_reads_timings(self):
         payload = [
             b'data: {"content": "a"}\n',
@@ -139,6 +144,11 @@ class StreamAndCliTest(unittest.TestCase):
         r = self.cli("1", "--out", str(out))
         self.assertEqual(r.returncode, 1)
         self.assertIn("output folder", r.stderr)
+
+    def test_cli_rejects_out_directory(self):
+        r = self.cli("1", "--out", self.tmp.name)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is a directory", r.stderr)
 
     def test_cli_help_documents_options(self):
         r = self.cli("--help")

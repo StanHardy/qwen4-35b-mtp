@@ -15,6 +15,7 @@ Arguments:
     --runs N        timed runs after one warmup (default 3)
     -h, --help      show this help
 """
+import ipaddress
 import json
 import os
 import re
@@ -67,7 +68,12 @@ def parse_args(argv):
 
 def is_local(url):
     host = (urllib.parse.urlparse(url).hostname or "").lower()
-    return host in ("127.0.0.1", "localhost", "::1") or host.startswith("127.")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def local_server_candidates(here=None):
@@ -98,6 +104,9 @@ def request_timings(url, body):
     timings = reply.get("timings") if isinstance(reply, dict) else None
     if not isinstance(timings, dict):
         sys.exit("probe.py: the server reply has no timings")
+    missing = [key for key in ("predicted_n", "predicted_per_second") if key not in timings]
+    if missing:
+        sys.exit("probe.py: the server timings are incomplete, missing " + ", ".join(missing))
     return timings
 
 
