@@ -3,6 +3,7 @@
 # live in system RAM and the MoE cache keeps the ones in use on the card, so it needs about 32 GB of RAM.
 #
 #   ./rtx-3060/serve.sh           32k: 32,768 window, f16 cache, MTP n-max 4, the fastest chat (the default)
+#   ./rtx-3060/serve.sh 64k       65,536 window, f16 cache, MTP n-max 4, for 64K agents
 #   ./rtx-3060/serve.sh 256k      262,144 window, q4_0 cache, MTP n-max 2
 #   ./rtx-3060/serve.sh 512k      557,056 window (a 524,288-token prompt and room to answer), q4_0 cache, MTP n-max 2
 #   ./rtx-3060/serve.sh 1m        1,048,576 window, q4_0 cache, MTP n-max 2
@@ -10,15 +11,18 @@
 #   ./rtx-3060/serve.sh --stock   the same preset with every switch off (LLAMA_SERVER=<stock llama-server> runs stock)
 #   ./rtx-3060/serve.sh --fast-prefill  32k: base 4,200 MiB MoE cache (shrinks with free VRAM) and -b/-ub 4096 for faster long prompts
 #   ./rtx-3060/serve.sh --dry-run  print the resolved settings and full command, then exit without starting
+#   ./rtx-3060/serve.sh --dry-run --json  same settings as one JSON object for scripts
 #
 # Options: --uncensored, --stock, --no-mtp, --n-max N, --threads N (default min(nproc, 8)), --no-bs, --cache MIB (the MoE cache on
 #          the card, sized to the free VRAM by default), --fast-prefill (32k preset only: base cache 4,200 MiB, shrunk
-#          with free VRAM unless --cache is given, plus -b/-ub 4096 before extra args), --dry-run, --host H (default 127.0.0.1), --port N (default 8080),
-#          --model PATH (a quant's folder or its first .gguf shard), -- <more llama-server args>
+#          with free VRAM unless --cache is given, plus -b/-ub 4096 before extra args), --dry-run, --json (with --dry-run),
+#          --start-timeout SECS (default 1800), --api-key-file PATH, --api-key-env VAR, --log-keep N (default 10),
+#          --host H (default 127.0.0.1), --port N (default 8080), --model PATH (a quant's folder or its first .gguf shard),
+#          -- <more llama-server args>
 # Env: LLAMA_SERVER (default ./llama.cpp-3060/build/bin/llama-server, or the .exe under build/bin/Release on Windows),
-#      QWEN4_MODEL (same as --model), QWEN4_LOG_DIR (default ~/.cache/qwen4-35b-mtp)
+#      QWEN4_MODEL (same as --model), QWEN4_LOG_DIR (default ~/.cache/qwen4-35b-mtp), QWEN4_LOG_KEEP (default 10)
 #
-# The presets are measured on a headless RTX 3060 12 GB with 11,962 MiB free. With a monitor on the card there is less
+# The reference cache sizes are for a headless RTX 3060 12 GB with 11,962 MiB free. With a monitor on the card there is less
 # free, and the MoE cache shrinks by the difference. After the start it waits for /health and sends one real request.
 # When the card runs out of memory the cache steps down 512 MiB (to 256 MiB), then the window 16,384 tokens (down to 16,384).
 set -u -o pipefail
@@ -26,6 +30,17 @@ set -u -o pipefail
 die() { printf 'serve.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 num() { local n=$1 out=''; while [ ${#n} -gt 3 ]; do out=",${n:${#n}-3}$out"; n=${n:0:${#n}-3}; done; printf '%s' "$n$out"; }
+json_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/\\r}
+  s=${s//$'\n'/\\n}
+  printf '%s' "$s"
+}
+json_string() { printf '"%s"' "$(json_escape "$1")"; }
+json_bool() { [ "$1" = 1 ] && printf 'true' || printf 'false'; }
 in_range() {
   local name=$1 val=$2 min=$3 max=$4
   case $val in ''|*[!0-9]*) die "$name takes a whole number, not '$val'" ;; esac
@@ -35,7 +50,10 @@ in_range() {
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 REF_FREE=11962
-PRESET=32k STOCK=0 MTP=1 NMAX='' CACHE='' THREADS='' BSAMP=1 FAST=0 DRYRUN=0 HOST=127.0.0.1 PORT=8080
+PRESET=32k STOCK=0 MTP=1 NMAX='' CACHE='' THREADS='' BSAMP=1 FAST=0 DRYRUN=0 JSONOUT=0 HOST=127.0.0.1 PORT=8080
+UNCENSORED=0 START_TIMEOUT=1800 API_KEY_FILE='' API_KEY_ENV=''
+LOG_KEEP=${QWEN4_LOG_KEEP:-10}
+LOAD_REPORT=${QWEN4_LOAD_REPORT_SECS:-15}
 EXTRA=()
 MODEL=${QWEN4_MODEL:-$ROOT/qwen4/UD-IQ4_XS}
 NAME=qwen4-35b-a3b GET='./rtx-3060/download.sh' PICKED=''
@@ -43,13 +61,18 @@ LOGDIR=${QWEN4_LOG_DIR:-$HOME/.cache/qwen4-35b-mtp}
 
 while [ $# -gt 0 ]; do
   case $1 in
-    32k|256k|512k|1m) PRESET=$1 ;;
+    32k|64k|256k|512k|1m) PRESET=$1 ;;
     --stock) STOCK=1 ;;
-    --uncensored) NAME=qwen4-35b-a3b-uncensored GET='./rtx-3060/download.sh --uncensored' ;;
+    --uncensored) UNCENSORED=1 NAME=qwen4-35b-a3b-uncensored GET='./rtx-3060/download.sh --uncensored' ;;
     --no-mtp) MTP=0 ;;
     --no-bs) BSAMP=0 ;;
     --fast-prefill) FAST=1 ;;
     --dry-run) DRYRUN=1 ;;
+    --json) JSONOUT=1 ;;
+    --start-timeout) START_TIMEOUT=${2:?--start-timeout needs seconds}; shift ;;
+    --api-key-file) API_KEY_FILE=${2:?--api-key-file needs a path}; shift ;;
+    --api-key-env) API_KEY_ENV=${2:?--api-key-env needs a variable name}; shift ;;
+    --log-keep) LOG_KEEP=${2:?--log-keep needs a number}; shift ;;
     --n-max) NMAX=${2:?--n-max needs a number}; shift ;;
     --cache) CACHE=${2:?--cache needs MiB}; shift ;;
     --threads) THREADS=${2:?--threads needs a number}; shift ;;
@@ -69,6 +92,7 @@ MODEL=${PICKED:-$MODEL}
 # preset: window, K/V type, n-max, batch, MoE cache MiB on a card with REF_FREE free, draft ubatch past 32K
 case $PRESET in
   32k)  CTX=32768   KV=f16  DEF_NMAX=4 UB=''   DEF_CACHE=7424 DRAFT_UB='' ;;
+  64k)  CTX=65536   KV=f16  DEF_NMAX=4 UB=4096 DEF_CACHE=5200 DRAFT_UB=512 ;;
   256k) CTX=262144  KV=q4_0 DEF_NMAX=2 UB=4096 DEF_CACHE=5200 DRAFT_UB=512 ;;
   512k) CTX=557056  KV=q4_0 DEF_NMAX=2 UB=4096 DEF_CACHE=3150 DRAFT_UB=512 ;;
   1m)   CTX=1048576 KV=q4_0 DEF_NMAX=2 UB=2048 DEF_CACHE=500  DRAFT_UB=128 ;;
@@ -86,6 +110,27 @@ in_range --n-max "$NMAX" 1 64
 in_range --port "$PORT" 1 65535
 in_range --threads "$THREADS" 1 256
 in_range --cache "${CACHE:-0}" 0 65536
+in_range --start-timeout "$START_TIMEOUT" 1 86400
+in_range --log-keep "$LOG_KEEP" 1 1000
+case $LOAD_REPORT in ''|*[!0-9]*|0) LOAD_REPORT=15 ;; esac
+[ "$JSONOUT" = 0 ] || [ "$DRYRUN" = 1 ] || die "--json works only with --dry-run"
+if [ -n "$API_KEY_FILE" ] && [ -n "$API_KEY_ENV" ]; then
+  die "use either --api-key-file or --api-key-env, not both"
+fi
+API_ARGS=() API_SECRET='' API_KEY_SOURCE=none
+if [ -n "$API_KEY_FILE" ]; then
+  [ -f "$API_KEY_FILE" ] || die "--api-key-file not found: $API_KEY_FILE"
+  [ -r "$API_KEY_FILE" ] || die "--api-key-file isn't readable: $API_KEY_FILE"
+  [ -s "$API_KEY_FILE" ] || die "--api-key-file is empty: $API_KEY_FILE"
+  API_ARGS=(--api-key-file "$API_KEY_FILE")
+  API_KEY_SOURCE=file
+fi
+if [ -n "$API_KEY_ENV" ]; then
+  case $API_KEY_ENV in ''|[0-9]*|*[!A-Za-z0-9_]*) die "--api-key-env needs an environment variable name, not '$API_KEY_ENV'" ;; esac
+  API_SECRET=$(printenv "$API_KEY_ENV" 2>/dev/null || true)
+  [ -n "$API_SECRET" ] || die "--api-key-env $API_KEY_ENV is not set or empty"
+  API_KEY_SOURCE=env
+fi
 
 # engine: the patched llama-server, which stock llama.cpp can stand in for with --stock
 SRV=${LLAMA_SERVER:-}
@@ -163,13 +208,22 @@ esac
 # long prompts (two 32K starts on Dec 23: 22.3 and 27.7 GiB, the 1M preset 25.2 GiB)
 MEM_AVAIL=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
 case $MEM_AVAIL in ''|*[!0-9]*) MEM_AVAIL=0 ;; esac
-[ "$MEM_AVAIL" -gt 0 ] && [ "$MEM_AVAIL" -lt 28000 ] && \
-  say "warning: $MEM_AVAIL MiB of RAM available, the server takes about 19 GB after the start and up to 28 GB after long prompts, it may fail or swap"
+WARNINGS=()
+if [ "$MEM_AVAIL" -gt 0 ] && [ "$MEM_AVAIL" -lt 28000 ]; then
+  WARNINGS+=("$MEM_AVAIL MiB of RAM available, the server takes about 19 GB after the start and up to 28 GB after long prompts, it may fail or swap")
+fi
 case $HOST in 127.0.0.1|localhost|::1) ;; *)
-  say "warning: serving on $HOST without a password: anyone who can reach port $PORT can use the model" ;;
+  if [ -n "$API_KEY_FILE" ] || [ -n "$API_KEY_ENV" ]; then
+    :
+  else
+    WARNINGS+=("serving on $HOST without a password: anyone who can reach port $PORT can use the model")
+  fi ;;
 esac
 
 # switches: env.sh for the patched kernels, or none of them for --stock
+# Auth comes only from --api-key-file or --api-key-env; inherited llama-server key
+# variables must not make the server authenticated while dry-run says "none".
+unset LLAMA_API_KEY LLAMA_ARG_API_KEY_FILE
 for v in $(env | grep -oE '^(GGML_CUDA_KOPT_|GGML_SCHED_KOPT_|LLAMA_KOPT_|LLAMA_DRAFT_|LLAMA_MTP_TWO|LLAMA_SPEC_PROMPT|LLAMA_KPOOL_)[A-Z0-9_]*'); do
   unset "$v"
 done
@@ -194,7 +248,7 @@ case $HOST in
 esac
 build_cmd() {
   CMD=("$SRV" -m "$MODEL" -a "$NAME" -ngl 99 -fa on -c "$CTX" -ctk "$KV" -ctv "$KV" --parallel 1 --fit off --jinja
-    ${SPEC[@]+"${SPEC[@]}"} ${BS[@]+"${BS[@]}"} ${BATCH[@]+"${BATCH[@]}"} -t "$THREADS"
+    ${API_ARGS[@]+"${API_ARGS[@]}"} ${SPEC[@]+"${SPEC[@]}"} ${BS[@]+"${BS[@]}"} ${BATCH[@]+"${BATCH[@]}"} -t "$THREADS"
     -cmoe -lm none --moe-cache-mib "$CACHE" --moe-cache-cpu-share 0
     --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --host "$HOST" --port "$PORT" ${EXTRA[@]+"${EXTRA[@]}"})
 }
@@ -208,7 +262,57 @@ mode_cmd() {
   else printf '%s' "patched (rtx-3060/env.sh $([ -n "$DRAFT_UB" ] && echo deep || echo short))"; fi
 }
 build_cmd
+if [ "$DRYRUN" = 1 ] && [ "$JSONOUT" = 1 ]; then
+  :
+else
+  for w in ${WARNINGS[@]+"${WARNINGS[@]}"}; do say "warning: $w"; done
+fi
 if [ "$DRYRUN" = 1 ]; then
+  if [ "$JSONOUT" = 1 ]; then
+    printf '{'
+    printf '"engine":'; json_string "$SRV"
+    printf ',"version":'; json_string "$VER"
+    printf ',"gpu":'; json_string "$GPU_NAME"
+    printf ',"free_vram_mib":%s' "$FREE"
+    printf ',"model":'; json_string "$MODEL"
+    printf ',"url":'; json_string "$URL"
+    printf ',"preset":'; json_string "$PRESET"
+    printf ',"ctx":%s,"kv":' "$CTX"; json_string "$KV"
+    printf ',"mtp":'; json_bool "$MTP"
+    printf ',"n_max":%s' "$NMAX"
+    printf ',"threads":%s' "$THREADS"
+    printf ',"cache_mib":%s' "$CACHE"
+    printf ',"fast_prefill":'; json_bool "$FAST"
+    printf ',"stock":'; json_bool "$STOCK"
+    printf ',"mode":'; json_string "$(mode_cmd)"
+    printf ',"switches":'; json_string "$(switches_cmd)"
+    printf ',"warnings":['
+    jfirst=1
+    for w in ${WARNINGS[@]+"${WARNINGS[@]}"}; do
+      [ "$jfirst" = 1 ] || printf ','
+      jfirst=0
+      json_string "$w"
+    done
+    printf ']'
+    printf ',"host":'; json_string "$HOST"
+    printf ',"port":%s' "$PORT"
+    printf ',"model_name":'; json_string "$NAME"
+    printf ',"uncensored":'; json_bool "$UNCENSORED"
+    printf ',"api_key_source":'; json_string "$API_KEY_SOURCE"
+    printf ',"api_key_path":'; json_string "$API_KEY_FILE"
+    printf ',"api_key_env":'; json_string "$API_KEY_ENV"
+    printf ',"log_dir":'; json_string "$LOGDIR"
+    printf ',"log_keep":%s' "$LOG_KEEP"
+    printf ',"command":['
+    jfirst=1
+    for c in "${CMD[@]}"; do
+      [ "$jfirst" = 1 ] || printf ','
+      jfirst=0
+      json_string "$c"
+    done
+    printf ']}\n'
+    exit 0
+  fi
   say "engine  $SRV${VER:+ ($VER)}"
   say "gpu     $GPU_NAME, $(num "$FREE") MiB free"
   say "model   $MODEL"
@@ -217,11 +321,35 @@ if [ "$DRYRUN" = 1 ]; then
   say "cache   $(num "$CACHE") MiB MoE cache$([ "$FAST" = 1 ] && echo " (fast prefill: -b 4096 -ub 4096)")"
   say "mode    $(mode_cmd)"
   say "switches $(switches_cmd)"
+  if [ -n "$API_KEY_FILE" ]; then
+    say "api     key file $API_KEY_FILE"
+  elif [ -n "$API_KEY_ENV" ]; then
+    say "api     key env $API_KEY_ENV"
+  fi
   say "command $(printf '%q ' "${CMD[@]}")"
   exit 0
 fi
 (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && die "port $PORT is already taken, pick another with --port"
 mkdir -p "$LOGDIR" || die "can't write logs to $LOGDIR"
+update_latest() { # LOG: point latest.log at the newest log; prefer a live hard link
+  local latest="$LOGDIR/latest.log"
+  rm -f "$latest" 2>/dev/null || true
+  if ln "$1" "$latest" 2>/dev/null && [ "$latest" -ef "$1" ]; then return 0; fi
+  if ln -s "$1" "$latest" 2>/dev/null && [ -L "$latest" ]; then return 0; fi
+  rm -f "$latest" 2>/dev/null || true
+  cp -f "$1" "$latest" 2>/dev/null && return 0
+  say "warning: can't update $latest"
+  return 1
+}
+prune_logs() { # LOG: keep the newest LOG_KEEP serve3060_*.log files, never this one
+  local current=$1 f i=0
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ "$f" = "$current" ] && continue
+    i=$((i + 1))
+    [ "$i" -lt "$LOG_KEEP" ] || rm -f "$f" 2>/dev/null || true
+  done < <(ls -1t "$LOGDIR"/serve3060_*.log 2>/dev/null || true)
+}
 PID='' LOG='' TAILPID=''
 cleanup() {
   if [ -n "$TAILPID" ]; then kill "$TAILPID" 2>/dev/null; TAILPID=''; fi
@@ -237,15 +365,29 @@ try() {
   build_cmd
   { printf '# %s\n' "$(switches_cmd)"
     printf '%q ' "${CMD[@]}"; printf '\n'; } > "$LOG"
-  "${CMD[@]}" >>"$LOG" 2>&1 &
+  prune_logs "$LOG"
+  update_latest "$LOG" || true
+  if [ -n "$API_KEY_ENV" ]; then
+    LLAMA_API_KEY="$API_SECRET" "${CMD[@]}" >>"$LOG" 2>&1 &
+  else
+    "${CMD[@]}" >>"$LOG" 2>&1 &
+  fi
   PID=$!
-  while [ $((SECONDS - t0)) -lt 1800 ]; do
+  say "loading waiting for /health, up to $START_TIMEOUT s, log: $LOG"
+  local elapsed last next_report=$LOAD_REPORT
+  while [ $((SECONDS - t0)) -lt "$START_TIMEOUT" ]; do
     kill -0 "$PID" 2>/dev/null || break
     curl -sf -m 5 "$URL/health" >/dev/null && break
     sleep 1
+    elapsed=$((SECONDS - t0))
+    if [ "$elapsed" -ge "$next_report" ]; then
+      last=$(grep -v '^[[:space:]]*$' "$LOG" 2>/dev/null | tail -n 1 || true)
+      say "loading ${elapsed}s/${START_TIMEOUT}s: ${last:-waiting for log output}"
+      next_report=$((elapsed + LOAD_REPORT))
+    fi
   done
   if kill -0 "$PID" 2>/dev/null; then
-    curl -sf -m 5 "$URL/health" >/dev/null || die "no /health after 30 minutes, see $LOG"
+    curl -sf -m 5 "$URL/health" >/dev/null || die "no /health after $START_TIMEOUT seconds, see $LOG"
     r=$(curl -s -m 600 "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
       -d '{"messages":[{"role":"user","content":"Say hi in five words."}],"max_tokens":32,"reasoning_effort":"off"}')
     sleep 1
@@ -282,6 +424,7 @@ while :; do
     say "serving $NAME at $URL/v1 (OpenAI compatible), window $(num "$CTX")"
     say "  speed check: python3 $ROOT/probe.py $URL"
     say "  log: $LOG"
+    say "  latest: $LOGDIR/latest.log"
     say "  Ctrl+C stops it"
     say ""
     tail -n 0 -f "$LOG" &

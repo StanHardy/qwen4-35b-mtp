@@ -22,6 +22,7 @@ A test note.
 
 SERVE = """case $PRESET in
   32k)  CTX=32768   KV=f16  DEF_NMAX=4 UB=''   DEF_CACHE=7424 DRAFT_UB='' ;;
+  64k)  CTX=65536   KV=f16  DEF_NMAX=4 UB=4096 DEF_CACHE=5200 DRAFT_UB=512 ;;
   256k) CTX=262144  KV=q4_0 DEF_NMAX=2 UB=4096 DEF_CACHE=5200 DRAFT_UB=512 ;;
   512k) CTX=557056  KV=q4_0 DEF_NMAX=2 UB=4096 DEF_CACHE=3150 DRAFT_UB=512 ;;
   1m)   CTX=1048576 KV=q4_0 DEF_NMAX=2 UB=2048 DEF_CACHE=500  DRAFT_UB=128 ;;
@@ -32,6 +33,7 @@ PRESET_TABLE = (
     "| preset | window | KV cache | MTP n-max | MoE cache on the card |\n"
     "|---|---|---|---|---|\n"
     "| `./rtx-3060/serve.sh` (32k) | 32,768 | f16 | 4 | 7,424 MiB |\n"
+    "| `./rtx-3060/serve.sh 64k` | 65,536 | f16 | 4 | 5,200 MiB |\n"
     "| `./rtx-3060/serve.sh 256k` | 262,144 | q4_0 | 2 | 5,200 MiB |\n"
     "| `./rtx-3060/serve.sh 512k` | 557,056 | q4_0 | 2 | 3,150 MiB |\n"
     "| `./rtx-3060/serve.sh 1m` | 1,048,576 | q4_0 | 2 | 500 MiB |"
@@ -150,7 +152,8 @@ class TableTest(unittest.TestCase):
 
     def test_missing_preset_line_reports_serve_path(self):
         self.write_synced_readme()
-        self.serve.write_text("case $PRESET in\n  32k) CTX=32768 KV=f16 DEF_NMAX=4 DEF_CACHE=7424 ;;\nesac\n",
+        self.serve.write_text("case $PRESET in\n  32k) CTX=32768 KV=f16 DEF_NMAX=4 DEF_CACHE=7424 ;;\n"
+                              "  64k) CTX=65536 KV=f16 DEF_NMAX=4 DEF_CACHE=5200 ;;\nesac\n",
                               encoding="utf-8")
         code, _, _ = self.call_main(["--check"])
         self.assertIn("rtx-3060/serve.sh: can't find the 256k preset line", str(code))

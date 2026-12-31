@@ -20,7 +20,7 @@ PSTART, PEND = "<!-- preset-table:start -->", "<!-- preset-table:end -->"
 KEYS = ("card", "baseline", "mtp", "n-max", "acceptance", "by")
 HEAD = ("| Card | Baseline tok/s | With MTP tok/s | Gain | n-max | Acceptance | Contributor |\n"
         "|---|---|---|---|---|---|---|")
-PRESETS = ("32k", "256k", "512k", "1m")
+PRESETS = ("32k", "64k", "256k", "512k", "1m")
 
 
 def load(path):
@@ -70,7 +70,7 @@ def table(rows):
 
 
 def load_presets(path):
-    """Read the four preset case lines from serve.sh and return their defaults."""
+    """Read the preset case lines from serve.sh and return their defaults."""
     if not path.is_file():
         sys.exit("rtx-3060/serve.sh not found")
     try:
@@ -79,7 +79,7 @@ def load_presets(path):
         sys.exit(f"rtx-3060/serve.sh: can't read: {e}")
     found = {}
     for line in text.splitlines():
-        m = re.match(r"\s*(32k|256k|512k|1m)\)\s*(.*)", line)
+        m = re.match(r"\s*(32k|64k|256k|512k|1m)\)\s*(.*)", line)
         if not m:
             continue
         name, rest = m.groups()

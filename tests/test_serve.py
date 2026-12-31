@@ -1,8 +1,10 @@
+import json
 import os
 import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -24,11 +26,16 @@ esac
 if [ -n "${STUB_STARTS:-}" ]; then echo start >> "$STUB_STARTS"; fi
 if [ -n "${STUB_ENV_LOG:-}" ]; then
   echo "LLAMA_KOPT_QSA_LIMIT=${LLAMA_KOPT_QSA_LIMIT:-unset}" >> "$STUB_ENV_LOG"
+  echo "LLAMA_API_KEY=${LLAMA_API_KEY:-unset}" >> "$STUB_ENV_LOG"
+  echo "LLAMA_ARG_API_KEY_FILE=${LLAMA_ARG_API_KEY_FILE:-unset}" >> "$STUB_ENV_LOG"
 fi
 if [ -n "${STUB_ARGS:-}" ]; then printf '%s\n' "$*" >> "$STUB_ARGS"; fi
 case "${STUB_MODE:-oom}" in
   boom)
     echo boom >&2 ;;
+  hang)
+    echo 'loading model test'
+    exec python -c 'import time; time.sleep(3)' ;;
   bsfail)
     has_bs=0
     for a in "$@"; do
@@ -50,6 +57,9 @@ echo "NVIDIA GeForce RTX 3060, 12288, ${STUB_FREE:-11962}"
 """
 
 SLEEP_STUB = """#!/bin/sh
+if [ "${STUB_REAL_SLEEP:-0}" = 1 ]; then
+  exec python -c 'import sys, time; time.sleep(float(sys.argv[1]))' "${1:-1}"
+fi
 exit 0
 """
 
@@ -109,13 +119,16 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertNotIn("set -u", r.stdout)
         self.assertNotIn("pipefail", r.stdout)
-        self.assertIn("min(nproc, 8)", r.stdout)
-        self.assertIn("--fast-prefill", r.stdout)
-        self.assertIn("--dry-run", r.stdout)
+        for flag in ("min(nproc, 8)", "--fast-prefill", "--dry-run", "--json", "--start-timeout",
+                     "--api-key-file", "--api-key-env", "--log-keep"):
+            self.assertIn(flag, r.stdout)
 
     def test_rejects_bad_option_values(self):
         for flag, value in (("--port", "0"), ("--port", "65536"), ("--n-max", "0"),
-                            ("--threads", "0"), ("--threads", "abc"), ("--cache", "65537")):
+                            ("--threads", "0"), ("--threads", "abc"), ("--cache", "65537"),
+                            ("--start-timeout", "0"), ("--start-timeout", "86401"),
+                            ("--start-timeout", "abc"), ("--log-keep", "0"),
+                            ("--log-keep", "1001"), ("--log-keep", "abc")):
             r = self.run_serve(flag, value)
             self.assertEqual(r.returncode, 1, (flag, value, r.stderr))
             self.assertIn(f"serve.sh: {flag}", r.stderr)
@@ -184,6 +197,23 @@ class ServeTest(unittest.TestCase):
         self.assertFalse((self.tmp / "logs").exists())
         self.assertFalse((self.tmp / "args.log").exists())
 
+    def test_64k_preset_dry_run_json(self):
+        r = self.run_serve("--dry-run", "--json", "64k", "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["preset"], "64k")
+        self.assertEqual(data["ctx"], 65536)
+        self.assertEqual(data["kv"], "f16")
+        self.assertEqual(data["n_max"], 4)
+        self.assertEqual(data["cache_mib"], 5200)
+        self.assertIn("rtx-3060/env.sh deep", data["mode"])
+        cmd = data["command"]
+        self.assertEqual(cmd[cmd.index("--moe-cache-mib") + 1], "5200")
+        self.assertIn("-b", cmd)
+        self.assertIn("-ub", cmd)
+        self.assertFalse((self.tmp / "starts.log").exists())
+
     def test_fast_prefill_dry_run_sets_cache_and_batch_args(self):
         r = self.run_serve("--dry-run", "--fast-prefill", "--model", self.model.as_posix(),
                            "--port", str(self.port))
@@ -242,6 +272,218 @@ class ServeTest(unittest.TestCase):
                            "--port", str(self.port))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("without a password", r.stdout + r.stderr)
+
+    def test_dry_run_json_outputs_machine_config(self):
+        r = self.run_serve("--dry-run", "--json", "--host", "0.0.0.0",
+                           "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertNotIn("engine  ", r.stdout)
+        self.assertNotIn("warning: ", r.stdout)
+        data = json.loads(r.stdout)
+        self.assertEqual(set(data), {
+            "engine", "version", "gpu", "free_vram_mib", "model", "url", "preset", "ctx",
+            "kv", "mtp", "n_max", "threads", "cache_mib", "fast_prefill", "stock", "mode",
+            "switches", "warnings", "host", "port", "model_name", "uncensored",
+            "api_key_source", "api_key_path", "api_key_env", "log_dir", "log_keep", "command"})
+        self.assertEqual(data["engine"], (self.bin / "llama-server").as_posix())
+        self.assertEqual(data["gpu"], "NVIDIA GeForce RTX 3060")
+        self.assertEqual(data["free_vram_mib"], 11962)
+        self.assertEqual(data["model"], self.model.as_posix())
+        self.assertEqual(data["url"], f"http://127.0.0.1:{self.port}")
+        self.assertEqual(data["preset"], "32k")
+        self.assertEqual(data["ctx"], 32768)
+        self.assertEqual(data["kv"], "f16")
+        self.assertIs(data["mtp"], True)
+        self.assertEqual(data["n_max"], 4)
+        self.assertIsInstance(data["threads"], int)
+        self.assertEqual(data["cache_mib"], 7424)
+        self.assertIs(data["fast_prefill"], False)
+        self.assertIs(data["stock"], False)
+        self.assertEqual(data["mode"], "patched (rtx-3060/env.sh short)")
+        self.assertEqual(data["switches"], "source rtx-3060/env.sh short")
+        self.assertTrue(any("serving on 0.0.0.0 without a password" in w for w in data["warnings"]))
+        self.assertEqual(data["host"], "0.0.0.0")
+        self.assertEqual(data["port"], self.port)
+        self.assertEqual(data["model_name"], "qwen4-35b-a3b")
+        self.assertIs(data["uncensored"], False)
+        self.assertEqual(data["api_key_source"], "none")
+        self.assertEqual(data["api_key_path"], "")
+        self.assertEqual(data["api_key_env"], "")
+        self.assertEqual(data["log_dir"], (self.tmp / "logs").as_posix())
+        self.assertEqual(data["log_keep"], 10)
+        self.assertIn("--spec-type", data["command"])
+        self.assertIn("--moe-cache-mib", data["command"])
+        self.assertFalse((self.tmp / "logs").exists())
+        self.assertFalse((self.tmp / "starts.log").exists())
+
+    def test_json_requires_dry_run(self):
+        r = self.run_serve("--json", "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--json works only with --dry-run", r.stderr)
+        self.assertFalse((self.tmp / "logs").exists())
+        self.assertFalse((self.tmp / "starts.log").exists())
+
+    def test_api_key_file_dry_run_and_runtime_redact_secret(self):
+        keyfile = self.tmp / "api_key.txt"
+        keyfile.write_text("super-secret-file-key\n", encoding="utf-8")
+        secret = "super-secret-file-key"
+        r = self.run_serve("--dry-run", "--api-key-file", keyfile.as_posix(),
+                           "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("api     key file ", r.stdout)
+        self.assertIn("--api-key-file", r.stdout)
+        self.assertIn(keyfile.as_posix(), r.stdout.replace("\\ ", " "))
+        self.assertNotIn(secret, r.stdout + r.stderr)
+
+        rj = self.run_serve("--dry-run", "--json", "--api-key-file", keyfile.as_posix(),
+                            "--host", "0.0.0.0", "--model", self.model.as_posix(),
+                            "--port", str(self.port))
+        self.assertEqual(rj.returncode, 0, rj.stderr)
+        self.assertNotIn(secret, rj.stdout + rj.stderr)
+        data = json.loads(rj.stdout)
+        self.assertEqual(data["api_key_source"], "file")
+        self.assertEqual(data["api_key_path"], keyfile.as_posix())
+        self.assertEqual(data["api_key_env"], "")
+        self.assertFalse(any("without a password" in w for w in data["warnings"]))
+        self.assertIn("--api-key-file", data["command"])
+        self.assertIn(keyfile.as_posix(), data["command"])
+
+        rt = self.run_serve("--no-bs", "--api-key-file", keyfile.as_posix(),
+                            "--model", self.model.as_posix(), "--port", str(self.port),
+                            env={"STUB_MODE": "boom"})
+        self.assertEqual(rt.returncode, 1, rt.stderr)
+        args = (self.tmp / "args.log").read_text(encoding="utf-8")
+        self.assertIn("--api-key-file", args)
+        self.assertIn(keyfile.as_posix(), args)
+        self.assertNotIn(secret, args + rt.stdout + rt.stderr)
+        for log in (self.tmp / "logs").glob("*.log"):
+            self.assertNotIn(secret, log.read_text(encoding="utf-8", errors="ignore"))
+
+    def test_api_key_env_dry_run_and_runtime_redact_secret(self):
+        secret = "super-secret-env-key"
+        env = {"QWEN_TEST_API_KEY": secret}
+        r = self.run_serve("--dry-run", "--api-key-env", "QWEN_TEST_API_KEY",
+                           "--model", self.model.as_posix(), "--port", str(self.port), env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("api     key env QWEN_TEST_API_KEY", r.stdout)
+        self.assertNotIn(secret, r.stdout + r.stderr)
+
+        rj = self.run_serve("--dry-run", "--json", "--api-key-env", "QWEN_TEST_API_KEY",
+                            "--host", "0.0.0.0", "--model", self.model.as_posix(),
+                            "--port", str(self.port), env=env)
+        self.assertEqual(rj.returncode, 0, rj.stderr)
+        self.assertNotIn(secret, rj.stdout + rj.stderr)
+        data = json.loads(rj.stdout)
+        self.assertEqual(data["api_key_source"], "env")
+        self.assertEqual(data["api_key_path"], "")
+        self.assertEqual(data["api_key_env"], "QWEN_TEST_API_KEY")
+        self.assertFalse(any("without a password" in w for w in data["warnings"]))
+        self.assertNotIn(secret, " ".join(data["command"]))
+
+        rt = self.run_serve("--no-bs", "--api-key-env", "QWEN_TEST_API_KEY",
+                            "--model", self.model.as_posix(), "--port", str(self.port),
+                            env=dict(env, STUB_MODE="boom"))
+        self.assertEqual(rt.returncode, 1, rt.stderr)
+        env_log = (self.tmp / "env.log").read_text(encoding="utf-8")
+        self.assertIn(f"LLAMA_API_KEY={secret}", env_log)
+        args = (self.tmp / "args.log").read_text(encoding="utf-8")
+        self.assertNotIn(secret, args + rt.stdout + rt.stderr)
+        for log in (self.tmp / "logs").glob("*.log"):
+            self.assertNotIn(secret, log.read_text(encoding="utf-8", errors="ignore"))
+
+    def test_api_key_option_errors(self):
+        missing = self.tmp / "missing_key.txt"
+        empty = self.tmp / "empty_key.txt"
+        empty.write_text("", encoding="utf-8")
+        good = self.tmp / "good_key.txt"
+        good.write_text("secret\n", encoding="utf-8")
+        cases = [
+            (["--api-key-file", missing.as_posix()], "--api-key-file not found"),
+            (["--api-key-file", empty.as_posix()], "--api-key-file is empty"),
+            (["--api-key-file", good.as_posix(), "--api-key-env", "QWEN_TEST_API_KEY"],
+             "use either --api-key-file or --api-key-env"),
+            (["--api-key-env", "QWEN_MISSING_KEY"], "is not set or empty"),
+            (["--api-key-env", "BAD-NAME"], "environment variable name"),
+        ]
+        for extra, text in cases:
+            r = self.run_serve("--dry-run", *extra, "--model", self.model.as_posix(),
+                               "--port", str(self.port),
+                               env={"QWEN_TEST_API_KEY": "x", "QWEN_MISSING_KEY": ""})
+            self.assertEqual(r.returncode, 1, (extra, r.stderr))
+            self.assertIn(text, r.stderr)
+            self.assertFalse((self.tmp / "logs").exists())
+        r = self.run_serve("--api-key-file")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--api-key-file needs a path", r.stderr)
+
+    def test_ambient_llama_api_key_env_is_cleared(self):
+        ambient_file = self.tmp / "ambient_key.txt"
+        ambient_file.write_text("ambient-secret\n", encoding="utf-8")
+        env = {"LLAMA_API_KEY": "ambient-secret",
+               "LLAMA_ARG_API_KEY_FILE": ambient_file.as_posix()}
+        r = self.run_serve("--dry-run", "--json", "--host", "0.0.0.0",
+                           "--model", self.model.as_posix(), "--port", str(self.port), env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("ambient-secret", r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["api_key_source"], "none")
+        self.assertTrue(any("serving on 0.0.0.0 without a password" in w for w in data["warnings"]))
+        self.assertNotIn("--api-key-file", data["command"])
+
+        rt = self.run_serve("--no-bs", "--model", self.model.as_posix(),
+                            "--port", str(self.port), env=dict(env, STUB_MODE="boom"))
+        self.assertEqual(rt.returncode, 1, rt.stderr)
+        env_log = (self.tmp / "env.log").read_text(encoding="utf-8")
+        self.assertIn("LLAMA_API_KEY=unset", env_log)
+        self.assertIn("LLAMA_ARG_API_KEY_FILE=unset", env_log)
+        self.assertNotIn("ambient-secret", env_log + rt.stdout + rt.stderr)
+
+    def test_remote_host_with_api_key_has_no_warning(self):
+        keyfile = self.tmp / "api_key.txt"
+        keyfile.write_text("secret\n", encoding="utf-8")
+        r = self.run_serve("--dry-run", "--host", "0.0.0.0", "--api-key-file",
+                           keyfile.as_posix(), "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("without a password", r.stdout + r.stderr)
+        self.assertIn("api     key file ", r.stdout)
+
+    def test_log_keep_prunes_old_logs_and_updates_latest(self):
+        logs_dir = self.tmp / "logs"
+        logs_dir.mkdir()
+        now = time.time()
+        for i, age in ((1, 300), (2, 200), (3, 100)):
+            old = logs_dir / f"serve3060_old{i}.log"
+            old.write_text(f"old{i}\n", encoding="utf-8")
+            os.utime(old, (now - age, now - age))
+        (logs_dir / "notes.log").write_text("keep me\n", encoding="utf-8")
+        (logs_dir / "keep.txt").write_text("keep me\n", encoding="utf-8")
+        r = self.run_serve("--no-bs", "--log-keep", "2", "--model", self.model.as_posix(),
+                           "--port", str(self.port), env={"STUB_MODE": "boom"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        remaining = sorted(p.name for p in logs_dir.glob("serve3060_*.log"))
+        self.assertEqual(len(remaining), 2, remaining)
+        self.assertIn("serve3060_old3.log", remaining)
+        self.assertNotIn("serve3060_old1.log", remaining)
+        self.assertNotIn("serve3060_old2.log", remaining)
+        self.assertTrue((logs_dir / "notes.log").is_file())
+        self.assertTrue((logs_dir / "keep.txt").is_file())
+        current_name = next(name for name in remaining if name != "serve3060_old3.log")
+        latest = logs_dir / "latest.log"
+        self.assertTrue(latest.is_file())
+        self.assertTrue(os.path.samefile(latest, logs_dir / current_name))
+        self.assertIn("# source rtx-3060/env.sh short", latest.read_text(encoding="utf-8"))
+
+    def test_start_timeout_loading_feedback(self):
+        r = self.run_serve("--no-bs", "--start-timeout", "2", "--model", self.model.as_posix(),
+                           "--port", str(self.port),
+                           env={"STUB_MODE": "hang", "STUB_REAL_SLEEP": "1",
+                                "QWEN4_LOAD_REPORT_SECS": "1"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("loading waiting for /health, up to 2 s, log:", r.stdout)
+        self.assertRegex(r.stdout, r"loading [0-9]+s/2s: loading model test", r.stderr)
+        self.assertIn("no /health after 2 seconds", r.stderr)
 
     def test_env_short_ignores_caller_deep(self):
         r = subprocess.run([BASH, "-c",
