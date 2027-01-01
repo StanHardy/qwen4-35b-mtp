@@ -35,7 +35,7 @@ class PairedUnitTest(unittest.TestCase):
         o = paired.parse_args([])
         self.assertEqual((o.preset, o.port, o.runs, o.timeout, o.uncensored, o.fast_prefill,
                           o.model, o.json_output, o.json_out),
-                         (DEFAULT_PRESET["name"], 8080, 3, 1800, False, False, None, False, None))
+                         (DEFAULT_PRESET["name"], 8080, 3, 1800, True, False, None, False, None))
 
     def test_parse_args_values(self):
         o = paired.parse_args(["--preset", NON_DEFAULT_PRESET, "--port", "8090", "--runs", "5", "--timeout", "60",
@@ -78,6 +78,9 @@ class PairedUnitTest(unittest.TestCase):
         self.assertEqual(base[base.index("--model"):base.index("--model") + 2], ["--model", "m.gguf"])
         self.assertEqual(base[base.index("--port"):base.index("--port") + 2], ["--port", "8090"])
         self.assertNotIn("--no-mtp", paired.serve_command(o, mtp=True))
+        official = paired.parse_args(["--official"])
+        self.assertFalse(official.uncensored)
+        self.assertIn("--official", paired.serve_command(official, mtp=False))
         self.assertEqual(paired.probe_command(o),
                          [sys.executable, str(paired.PROBE), "http://127.0.0.1:8090", "--runs", "5", "--json"])
 
@@ -194,7 +197,7 @@ class PairedLifecycleTest(unittest.TestCase):
             "n_max": p["nmax"], "threads": 8, "cache_mib": p["cache"],
             "fast_prefill": False, "stock": False, "mode": f"patched (rtx-3060/env.sh {mode})",
             "switches": switches, "warnings": [], "host": "127.0.0.1",
-            "port": 8080, "model_name": "qwen4-35b-a3b", "uncensored": False,
+            "port": 8080, "model_name": "qwen4-35b-a3b-uncensored", "uncensored": True,
             "api_key_source": "none", "api_key_path": "", "api_key_env": "",
             "log_dir": "/tmp", "log_keep": 10, "command": ["./rtx-3060/serve.sh"]})
         self.probe_counter = self.root / "probe.count"

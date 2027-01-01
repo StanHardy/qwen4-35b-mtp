@@ -8,7 +8,7 @@
 #
 # It checks git, curl, Python 3, CMake 3.18+, nvcc (CUDA 12.4+), a C++17 compiler, nvidia-smi against the VRAM
 # limits in rtx-3060/card.conf, RAM against the limit there (reads /proc/meminfo, or Windows PowerShell) and free disk at
-# the repo root (about 32 GB for the official model; 52.6 GB with the uncensored model too).
+# the repo root (about 32 GB for one model; about 60 GB with both models).
 # It exits 0 when no check fails, 1 otherwise, and never loads a model or needs a GPU for --help.
 set -u -o pipefail
 
@@ -325,9 +325,9 @@ if command -v df >/dev/null 2>&1; then
   else
     FREE_GB=$((FREE_KB * 1024 / 1000000000))
     if [ "$FREE_KB" -lt "$NEED_KB" ]; then
-      fail disk "disk: ${FREE_GB} GB free at $ROOT: need at least ${MIN_FREE_DISK_GB} GB for the official model plus space for the llama.cpp build (about 60 GB with the uncensored model too)"
+      fail disk "disk: ${FREE_GB} GB free at $ROOT: need at least ${MIN_FREE_DISK_GB} GB for one model plus space for the llama.cpp build (about 60 GB with both models)"
     else
-      ok disk "disk: ${FREE_GB} GB free at $ROOT (official model needs at least ${MIN_FREE_DISK_GB} GB; about 60 GB with both models)"
+      ok disk "disk: ${FREE_GB} GB free at $ROOT (one model needs at least ${MIN_FREE_DISK_GB} GB; about 60 GB with both models)"
     fi
   fi
 else

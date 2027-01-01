@@ -9,13 +9,14 @@ GPU; the unit tests use stubs and no GPU.
 Usage:
     python3 smoke.py
     python3 smoke.py --preset PRESET --runs 1 --json
-    python3 smoke.py --uncensored --model qwen4/UD-IQ4_XS
+    python3 smoke.py --official --model qwen4/UD-IQ4_XS
 
 Options:
     --preset NAME    {presets} (default {default})
     --port N         server port on 127.0.0.1 (default 8080)
     --runs N         timed probe runs after one warmup (default 1)
-    --uncensored     serve the uncensored model
+    --uncensored     serve the uncensored model (default; kept for compatibility)
+    --official       serve the official model
     --fast-prefill   use serve.sh --fast-prefill (fast-prefill preset: {fast_presets})
     --model PATH     pass PATH to serve.sh --model
     --timeout SECS   seconds to wait for the server to be ready (default 1800)
@@ -58,7 +59,7 @@ class Options:
     preset: str = DEFAULT_PRESET
     port: int = DEFAULT_PORT
     runs: int = DEFAULT_RUNS
-    uncensored: bool = False
+    uncensored: bool = True
     fast_prefill: bool = False
     model: object = None
     timeout: int = DEFAULT_TIMEOUT
@@ -108,6 +109,8 @@ def parse_args(argv):
                 opts.model = value
         elif a == "--uncensored":
             opts.uncensored = True
+        elif a == "--official":
+            opts.uncensored = False
         elif a == "--fast-prefill":
             opts.fast_prefill = True
         elif a == "--json":
@@ -127,6 +130,8 @@ def serve_command(opts):
     cmd = [BASH, str(SERVE), opts.preset]
     if opts.uncensored:
         cmd.append("--uncensored")
+    else:
+        cmd.append("--official")
     if opts.fast_prefill:
         cmd.append("--fast-prefill")
     if opts.model is not None:

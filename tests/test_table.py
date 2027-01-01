@@ -332,6 +332,7 @@ class TableTest(unittest.TestCase):
         row = (f"| `./rtx-3060/serve.sh` ({p['name']}) | {p['ctx']:,} | {p['kv']} | {p['nmax']} | "
                f"{p['cache']:,} MiB | {fast} |")
         self.assertIn(row, text)
-        self.assertNotIn(f"{p['cache'] + 424:,} MiB", text)
+        old_row = row.replace(f"{p['cache']:,} MiB", f"{p['cache'] + 424:,} MiB")
+        self.assertNotIn(old_row, text)
         self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()),
                          ["README.md", "presets.conf"])

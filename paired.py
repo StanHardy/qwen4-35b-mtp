@@ -8,8 +8,8 @@ The output is the paired difference, which is the number the card contract asks 
 Usage:
     python3 paired.py
     python3 paired.py --preset PRESET --port 8090 --runs 5
-    python3 paired.py --uncensored --fast-prefill --json --json-out paired.json
-    python3 paired.py --model qwen4/UD-IQ4_XS --json
+    python3 paired.py --preset 32k --fast-prefill --json --json-out paired.json
+    python3 paired.py --official --model qwen4/UD-IQ4_XS --json
     python3 paired.py --card cards/my-3060.md --by "@myhandle"
     python3 paired.py --preset PRESET --markdown --by "@myhandle"
 
@@ -17,7 +17,8 @@ Options:
     --preset NAME     {presets} (default {default})
     --port N          server port on 127.0.0.1 (default 8080)
     --runs N          timed probe runs per arm after one warmup (default 3)
-    --uncensored      serve the uncensored model in both arms
+    --uncensored      serve the uncensored model in both arms (default; kept for compatibility)
+    --official        serve the official model in both arms
     --fast-prefill    use serve.sh --fast-prefill in both arms (fast-prefill preset: {fast_presets})
     --model PATH      pass PATH to serve.sh --model in both arms
     --timeout SECS    seconds to wait for "serving" after each start (default 1800)
@@ -63,7 +64,7 @@ class Options:
     preset: str = DEFAULT_PRESET
     port: int = DEFAULT_PORT
     runs: int = DEFAULT_RUNS
-    uncensored: bool = False
+    uncensored: bool = True
     fast_prefill: bool = False
     model: object = None
     timeout: int = DEFAULT_TIMEOUT
@@ -138,6 +139,8 @@ def parse_args(argv):
                 opts.note = value
         elif a == "--uncensored":
             opts.uncensored = True
+        elif a == "--official":
+            opts.uncensored = False
         elif a == "--fast-prefill":
             opts.fast_prefill = True
         elif a == "--json":
@@ -164,6 +167,8 @@ def serve_command(opts, mtp):
         cmd.append("--no-mtp")
     if opts.uncensored:
         cmd.append("--uncensored")
+    else:
+        cmd.append("--official")
     if opts.fast_prefill:
         cmd.append("--fast-prefill")
     if opts.model is not None:

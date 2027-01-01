@@ -2,15 +2,16 @@
 # serve.sh: Qwen4-35B-A3B on a 12 GB RTX 3060 with the patched llama.cpp from rtx-3060/build.sh, MTP on. The experts
 # live in system RAM and the MoE cache keeps the ones in use on the card, so it needs about 32 GB of RAM.
 #
-#   ./rtx-3060/serve.sh           serve the default preset (first row of rtx-3060/presets.conf)
+#   ./rtx-3060/serve.sh           serve the uncensored model with the default preset (first row of rtx-3060/presets.conf)
 #   ./rtx-3060/serve.sh PRESET    serve a preset from rtx-3060/presets.conf (listed by --help)
-#   ./rtx-3060/serve.sh --uncensored   the uncensored model with any preset (./rtx-3060/download.sh --uncensored gets it)
+#   ./rtx-3060/serve.sh --uncensored   the uncensored model with any preset (the default; ./rtx-3060/download.sh --uncensored gets it)
+#   ./rtx-3060/serve.sh --official    the official model with any preset (./rtx-3060/download.sh gets it)
 #   ./rtx-3060/serve.sh --stock   the same preset with every switch off (LLAMA_SERVER=<stock llama-server> runs stock)
 #   ./rtx-3060/serve.sh --fast-prefill  use the fast-prefill MoE cache and batch size on a preset that supports it
 #   ./rtx-3060/serve.sh --dry-run  print the resolved settings and full command, then exit without starting
 #   ./rtx-3060/serve.sh --dry-run --json  same settings as one JSON object for scripts
 #
-# Options: --uncensored, --stock, --no-mtp, --n-max N, --threads N (default min(nproc, 8)), --no-bs, --cache MIB (the MoE cache on
+# Options: --uncensored, --official, --stock, --no-mtp, --n-max N, --threads N (default min(nproc, 8)), --no-bs, --cache MIB (the MoE cache on
 #          the card, sized to the free VRAM by default), --fast-prefill (on presets with a fast-prefill cache: that base cache
 #          shrinks with free VRAM unless --cache is given, plus the fast-prefill batch size before extra args), --dry-run, --json (with --dry-run),
 #          --start-timeout SECS (default 1800), --api-key-file PATH, --api-key-env VAR, --log-keep N (default 10),
@@ -27,14 +28,10 @@ set -u -o pipefail
 
 die() { printf 'serve.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
-num() { local n=$1 out=''; while [ ${#n} -gt 3 ]; do out=",${n:${#n}-3}$out"; n=${n:0:${#n}-3}; done; printf '%s' "$n$out"; }
-json_escape() {
+trim() {
   local s=$1
-  s=${s//\\/\\\\}
-  s=${s//\"/\\\"}
-  s=${s//$'\t'/\\t}
-  s=${s//$'\r'/\\r}
-  s=${s//$'\n'/\\n}
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
   printf '%s' "$s"
 }
 json_string() { printf '"%s"' "$(json_escape "$1")"; }
@@ -42,26 +39,36 @@ json_bool() { [ "$1" = 1 ] && printf 'true' || printf 'false'; }
 in_range() {
   local name=$1 val=$2 min=$3 max=$4
   case $val in ''|*[!0-9]*) die "$name takes a whole number, not '$val'" ;; esac
+  if [ "$val" != 0 ]; then
+    case $val in 0*) die "$name must not have a leading zero, not $val" ;; esac
+  fi
   [ "$val" -ge "$min" ] && [ "$val" -le "$max" ] || die "$name must be $min to $max, not $val"
+}
+need_opt() { # FLAG HAVE VALUE WHAT
+  local flag=$1 have=$2 val=${3-} what=$4
+  if [ "$have" -lt 2 ] || [ -z "$val" ] || [[ $val == -* ]]; then
+    die "$flag needs $what"
+  fi
 }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
+LIB="$HERE/lib.sh"
+[ -r "$LIB" ] || die "can't read $LIB"
+# shellcheck source=rtx-3060/lib.sh
+source "$LIB" || die "can't read $LIB"
 CARD_FILE="$HERE/card.conf"
 [ -r "$CARD_FILE" ] || die "can't read $CARD_FILE"
-# shellcheck source=rtx-3060/card.conf
-source "$CARD_FILE" || die "can't read $CARD_FILE"
+load_card_conf "$CARD_FILE" || exit 2
 CACHE_LIB="$HERE/moe-cache.sh"
 [ -r "$CACHE_LIB" ] || die "can't read $CACHE_LIB"
 # shellcheck source=rtx-3060/moe-cache.sh
 source "$CACHE_LIB" || die "can't read $CACHE_LIB"
 PRESET='' STOCK=0 MTP=1 NMAX='' CACHE='' THREADS='' BSAMP=1 FAST=0 DRYRUN=0 JSONOUT=0 HOST=127.0.0.1 PORT=8080
-UNCENSORED=0 START_TIMEOUT=1800 API_KEY_FILE='' API_KEY_ENV=''
+MODEL_KIND=uncensored PICKED='' START_TIMEOUT=1800 API_KEY_FILE='' API_KEY_ENV=''
 LOG_KEEP=${QWEN4_LOG_KEEP:-10}
 LOAD_REPORT=${QWEN4_LOAD_REPORT_SECS:-15}
 EXTRA=()
-MODEL=${QWEN4_MODEL:-$ROOT/qwen4/UD-IQ4_XS}
-NAME=qwen4-35b-a3b GET='./rtx-3060/download.sh' PICKED=''
 LOGDIR=${QWEN4_LOG_DIR:-$HOME/.cache/qwen4-35b-mtp}
 
 # presets.conf: whitespace-separated rows; comments and blank lines are ignored; the first row is the default
@@ -158,22 +165,23 @@ PRESET=$DEFAULT_PRESET
 while [ $# -gt 0 ]; do
   case $1 in
     --stock) STOCK=1 ;;
-    --uncensored) UNCENSORED=1 NAME=qwen4-35b-a3b-uncensored GET='./rtx-3060/download.sh --uncensored' ;;
+    --uncensored) MODEL_KIND=uncensored ;;
+    --official) MODEL_KIND=official ;;
     --no-mtp) MTP=0 ;;
     --no-bs) BSAMP=0 ;;
     --fast-prefill) FAST=1 ;;
     --dry-run) DRYRUN=1 ;;
     --json) JSONOUT=1 ;;
-    --start-timeout) START_TIMEOUT=${2:?--start-timeout needs seconds}; shift ;;
-    --api-key-file) API_KEY_FILE=${2:?--api-key-file needs a path}; shift ;;
-    --api-key-env) API_KEY_ENV=${2:?--api-key-env needs a variable name}; shift ;;
-    --log-keep) LOG_KEEP=${2:?--log-keep needs a number}; shift ;;
-    --n-max) NMAX=${2:?--n-max needs a number}; shift ;;
-    --cache) CACHE=${2:?--cache needs MiB}; shift ;;
-    --threads) THREADS=${2:?--threads needs a number}; shift ;;
-    --host) HOST=${2:?--host needs an address}; shift ;;
-    --port) PORT=${2:?--port needs a number}; shift ;;
-    --model) PICKED=${2:?--model needs a path}; shift ;;
+    --start-timeout) need_opt "$1" $# "${2-}" seconds; START_TIMEOUT=$2; shift ;;
+    --api-key-file) need_opt "$1" $# "${2-}" "a path"; API_KEY_FILE=$2; shift ;;
+    --api-key-env) need_opt "$1" $# "${2-}" "a variable name"; API_KEY_ENV=$2; shift ;;
+    --log-keep) need_opt "$1" $# "${2-}" "a number"; LOG_KEEP=$2; shift ;;
+    --n-max) need_opt "$1" $# "${2-}" "a number"; NMAX=$2; shift ;;
+    --cache) need_opt "$1" $# "${2-}" MiB; CACHE=$2; shift ;;
+    --threads) need_opt "$1" $# "${2-}" "a number"; THREADS=$2; shift ;;
+    --host) need_opt "$1" $# "${2-}" "an address"; HOST=$2; shift ;;
+    --port) need_opt "$1" $# "${2-}" "a number"; PORT=$2; shift ;;
+    --model) need_opt "$1" $# "${2-}" "a path"; PICKED=$2; shift ;;
     -h|--help) show_help; exit 0 ;;
     --) shift; EXTRA=("$@"); break ;;
     *)
@@ -183,9 +191,16 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-# --uncensored serves the folder download.sh fills, and with --model it only names the model in the API
-[ "$NAME" = qwen4-35b-a3b ] || MODEL=$ROOT/qwen4-uncensored
-MODEL=${PICKED:-$MODEL}
+# model profile: uncensored is the default, --official selects the official model; --model or QWEN4_MODEL overrides the path
+case $MODEL_KIND in
+  official)
+    UNCENSORED=0 NAME=qwen4-35b-a3b GET='./rtx-3060/download.sh'
+    DEFAULT_MODEL=$ROOT/qwen4/UD-IQ4_XS ;;
+  *)
+    UNCENSORED=1 NAME=qwen4-35b-a3b-uncensored GET='./rtx-3060/download.sh --uncensored'
+    DEFAULT_MODEL=$ROOT/qwen4-uncensored ;;
+esac
+MODEL=${PICKED:-${QWEN4_MODEL:-$DEFAULT_MODEL}}
 
 # preset: window, K/V type, n-max, batch, MoE cache MiB on a card with REF_FREE_MIB free, draft ubatch past 32K
 load_preset "$PRESET"
@@ -210,7 +225,7 @@ in_range --threads "$THREADS" 1 256
 in_range --cache "${CACHE:-0}" 0 65536
 in_range --start-timeout "$START_TIMEOUT" 1 86400
 in_range --log-keep "$LOG_KEEP" 1 1000
-case $LOAD_REPORT in ''|*[!0-9]*|0) LOAD_REPORT=15 ;; esac
+in_range QWEN4_LOAD_REPORT_SECS "$LOAD_REPORT" 1 86400
 [ "$JSONOUT" = 0 ] || [ "$DRYRUN" = 1 ] || die "--json works only with --dry-run"
 if [ -n "$API_KEY_FILE" ] && [ -n "$API_KEY_ENV" ]; then
   die "use either --api-key-file or --api-key-env, not both"
@@ -251,8 +266,9 @@ VER=$("$SRV" --version 2>&1 | grep -m1 -oE 'build [0-9]+, commit [0-9a-f]+' || t
 command -v nvidia-smi >/dev/null || die "needs nvidia-smi (the NVIDIA driver)"
 GPUQ=$(nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null | head -1)
 [ -n "$GPUQ" ] || die "nvidia-smi sees no GPU"
-GPU_NAME=$(cut -d, -f1 <<<"$GPUQ" | sed 's/^ *//')
-FREE=$(cut -d, -f3 <<<"$GPUQ" | tr -d ' ')
+IFS=, read -r GPU_NAME GPU_TOTAL FREE <<<"$GPUQ"
+GPU_NAME=$(trim "$GPU_NAME")
+FREE=$(trim "$FREE")
 case $FREE in ''|*[!0-9]*) die "nvidia-smi gave no free VRAM number: $GPUQ" ;; esac
 [ "$FREE" -ge "$MIN_FREE_VRAM_MIB" ] || die "only $FREE MiB of VRAM free on $GPU_NAME: the presets need about $(num "$WARN_FREE_VRAM_MIB") MiB (close what holds the card, nvidia-smi shows it)"
 if [ -z "$CACHE" ]; then
@@ -424,7 +440,18 @@ if [ "$DRYRUN" = 1 ]; then
   say "command $(printf '%q ' "${CMD[@]}")"
   exit 0
 fi
-(exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && die "port $PORT is already taken, pick another with --port"
+port_in_use() {
+  local host=$HOST probe
+  case $host in
+    0.0.0.0|'') probe=127.0.0.1 ;;
+    ::|'[::]') probe=::1 ;;
+    \[*) probe=${host#[} ; probe=${probe%]} ;;
+    *) probe=$host ;;
+  esac
+  [ -n "$probe" ] || return 1
+  (exec 3<>"/dev/tcp/$probe/$PORT") 2>/dev/null
+}
+port_in_use && die "port $PORT is already taken, pick another with --port"
 mkdir -p "$LOGDIR" || die "can't write logs to $LOGDIR"
 update_latest() { # LOG: point latest.log at the newest log; prefer a live hard link
   local latest="$LOGDIR/latest.log"
@@ -432,7 +459,10 @@ update_latest() { # LOG: point latest.log at the newest log; prefer a live hard 
   if ln "$1" "$latest" 2>/dev/null && [ "$latest" -ef "$1" ]; then return 0; fi
   if ln -s "$1" "$latest" 2>/dev/null && [ -L "$latest" ]; then return 0; fi
   rm -f "$latest" 2>/dev/null || true
-  cp -f "$1" "$latest" 2>/dev/null && return 0
+  if cp -f "$1" "$latest" 2>/dev/null; then
+    say "warning: latest.log is a snapshot because hard links and symlinks failed"
+    return 0
+  fi
   say "warning: can't update $latest"
   return 1
 }
@@ -445,7 +475,7 @@ prune_logs() { # LOG: keep the newest LOG_KEEP serve3060_*.log files, never this
     [ "$i" -lt "$LOG_KEEP" ] || rm -f "$f" 2>/dev/null || true
   done < <(ls -1t "$LOGDIR"/serve3060_*.log 2>/dev/null || true)
 }
-PID='' LOG='' TAILPID=''
+PID='' LOG='' TAILPID='' LOG_SEQ=0
 cleanup() {
   if [ -n "$TAILPID" ]; then kill "$TAILPID" 2>/dev/null; TAILPID=''; fi
   if [ -n "$PID" ]; then kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; PID=''; fi
@@ -456,7 +486,8 @@ trap cleanup EXIT
 # one start: 0 = serving, 1 = out of GPU memory (try smaller), 2 = try again without -bs; anything else ends the script
 try() {
   local r t0=$SECONDS
-  LOG="$LOGDIR/serve3060_${PRESET}_$([ "$STOCK" = 1 ] && echo stock || echo patched)_$([ "$MTP" = 1 ] && echo "mtp$NMAX" || echo nomtp)_c${CTX}_m${CACHE}_$(date +%Y%m%d_%H%M%S).log"
+  LOG_SEQ=$((LOG_SEQ + 1))
+  LOG="$LOGDIR/serve3060_${PRESET}_$([ "$STOCK" = 1 ] && echo stock || echo patched)_$([ "$MTP" = 1 ] && echo "mtp$NMAX" || echo nomtp)_c${CTX}_m${CACHE}_$(date +%Y%m%d_%H%M%S)_$$_${LOG_SEQ}.log"
   build_cmd
   { printf '# %s\n' "$(switches_cmd)"
     printf '%q ' "${CMD[@]}"; printf '\n'; } > "$LOG"
@@ -534,7 +565,7 @@ while :; do
     CACHE=$((CACHE - 512)); [ "$CACHE" -lt 256 ] && CACHE=256
     say "  out of GPU memory, stepping the MoE cache down to $(num "$CACHE") MiB"
   elif [ "$CTX" -gt 16384 ]; then
-    CTX=$((CTX - 16384))
+    CTX=$((CTX - 16384)); [ "$CTX" -lt 16384 ] && CTX=16384
     say "  out of GPU memory, stepping the window down to $(num "$CTX")"
   else
     die "still out of GPU memory: free some VRAM (nvidia-smi shows what holds it) or pick a smaller preset"

@@ -203,6 +203,9 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(smoke.parse_args([]).preset, DEFAULT_PRESET["name"])
         for name in PRESET_NAMES:
             self.assertEqual(smoke.parse_args(["--preset", name]).preset, name)
+        official = smoke.parse_args(["--official"])
+        self.assertFalse(official.uncensored)
+        self.assertIn("--official", smoke.serve_command(official))
 
     def test_help_and_validation(self):
         r = self.run_smoke("--help")
@@ -269,7 +272,7 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(data["url"], f"http://127.0.0.1:{port}")
         self.assertEqual(data["preset"], FAST_PRESET["name"])
         self.assertEqual(data["runs"], 1)
-        self.assertFalse(data["uncensored"])
+        self.assertTrue(data["uncensored"])
         self.assertTrue(data["fast_prefill"])
         self.assertEqual(data["probe"]["median_tok_s"], 60.0)
         serve_args = json.loads(self.serve_args.read_text(encoding="utf-8"))

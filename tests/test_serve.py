@@ -126,6 +126,9 @@ class ServeTest(unittest.TestCase):
         shutil.copy(SERVE, rtx / "serve.sh")
         shutil.copy(ROOT / "rtx-3060" / "card.conf", rtx / "card.conf")
         shutil.copy(ROOT / "rtx-3060" / "moe-cache.sh", rtx / "moe-cache.sh")
+        shutil.copy(ROOT / "rtx-3060" / "lib.sh", rtx / "lib.sh")
+        shutil.copy(ROOT / "rtx-3060" / "env.sh", rtx / "env.sh")
+        shutil.copy(ROOT / "rtx-3060" / "draft_vocab.txt", rtx / "draft_vocab.txt")
         (rtx / "presets.conf").write_text(presets_text, encoding="utf-8")
         return rtx / "serve.sh"
 
@@ -243,9 +246,10 @@ class ServeTest(unittest.TestCase):
         starts = (self.tmp / "starts.log").read_text().splitlines()
         cache = DEFAULT_PRESET["cache"]
         cache_steps = -(-(cache - 256) // 512) if cache > 256 else 0
-        self.assertEqual(len(starts), 1 + cache_steps + 1)  # first start + cache steps + 1 window step
+        window_steps = -(-(DEFAULT_PRESET["ctx"] - 16384) // 16384) if DEFAULT_PRESET["ctx"] > 16384 else 0
+        self.assertEqual(len(starts), 1 + cache_steps + window_steps)
         self.assertEqual(r.stdout.count("stepping the MoE cache down"), cache_steps)
-        self.assertEqual(r.stdout.count("stepping the window down"), 1)
+        self.assertEqual(r.stdout.count("stepping the window down"), window_steps)
         self.assertIn("stepping the MoE cache down to 256 MiB", r.stdout)
         self.assertIn("stepping the window down to 16,384", r.stdout)
         self.assertIn("still out of GPU memory", r.stderr)
@@ -255,7 +259,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(first_line, env_log_first_line(DEFAULT_PRESET))
 
     def test_bs_retry_does_not_consume_a_step(self):
-        r = self.run_serve("--cache", "300", "--model", self.model.as_posix(),
+        r = self.run_serve("32k", "--cache", "300", "--model", self.model.as_posix(),
                            "--port", str(self.port),
                            env={"STUB_BS": "1", "STUB_MODE": "bsfail"})
         self.assertEqual(r.returncode, 1, r.stderr)
@@ -265,7 +269,7 @@ class ServeTest(unittest.TestCase):
         self.assertIn("still out of GPU memory", r.stderr)
 
     def test_extra_deep_does_not_enable_deep_env(self):
-        r = self.run_serve("--model", self.model.as_posix(), "--port", str(self.port),
+        r = self.run_serve("32k", "--model", self.model.as_posix(), "--port", str(self.port),
                            "--", "deep", env={"STUB_MODE": "boom"})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("LLAMA_KOPT_QSA_LIMIT=unset",
@@ -387,6 +391,34 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("without a password", r.stdout + r.stderr)
 
+    def test_default_is_uncensored_model_at_256k(self):
+        repo = helpers.copy_rtx_tree(self.tmp / "repo")
+        model_dir = repo / "qwen4-uncensored"
+        model_dir.mkdir()
+        (model_dir / "model.gguf").write_bytes(b"")
+        r = self.run_serve_script(repo / "rtx-3060" / "serve.sh", "--dry-run", "--json",
+                                  "--stock", "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual((data["preset"], data["ctx"]), ("256k", 262144))
+        self.assertEqual(data["model_name"], "qwen4-35b-a3b-uncensored")
+        self.assertIs(data["uncensored"], True)
+        self.assertTrue(data["model"].replace("\\", "/").endswith("/qwen4-uncensored/model.gguf"))
+
+    def test_official_model_selection_restores_metadata(self):
+        r = self.run_serve("--dry-run", "--json", "--stock", "--official",
+                           "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["model_name"], "qwen4-35b-a3b")
+        self.assertIs(data["uncensored"], False)
+        repo = helpers.copy_rtx_tree(self.tmp / "official-repo")
+        r = self.run_serve_script(repo / "rtx-3060" / "serve.sh", "--dry-run", "--stock",
+                                  "--official", "--port", str(self.port))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("get it with:  ./rtx-3060/download.sh", r.stderr)
+        self.assertNotIn("--uncensored", r.stderr)
+
     def test_dry_run_json_outputs_machine_config(self):
         r = self.run_serve("--dry-run", "--json", "--host", "0.0.0.0",
                            "--model", self.model.as_posix(), "--port", str(self.port))
@@ -421,8 +453,8 @@ class ServeTest(unittest.TestCase):
         self.assertTrue(any("serving on 0.0.0.0 without a password" in w for w in data["warnings"]))
         self.assertEqual(data["host"], "0.0.0.0")
         self.assertEqual(data["port"], self.port)
-        self.assertEqual(data["model_name"], "qwen4-35b-a3b")
-        self.assertIs(data["uncensored"], False)
+        self.assertEqual(data["model_name"], "qwen4-35b-a3b-uncensored")
+        self.assertIs(data["uncensored"], True)
         self.assertEqual(data["api_key_source"], "none")
         self.assertEqual(data["api_key_path"], "")
         self.assertEqual(data["api_key_env"], "")
@@ -554,6 +586,82 @@ class ServeTest(unittest.TestCase):
         self.assertIn("LLAMA_API_KEY=unset", env_log)
         self.assertIn("LLAMA_ARG_API_KEY_FILE=unset", env_log)
         self.assertNotIn("ambient-secret", env_log + rt.stdout + rt.stderr)
+
+    def test_leading_zero_option_values_are_rejected(self):
+        for flag, value in (("--port", "08080"), ("--n-max", "04"),
+                            ("--cache", "06000"), ("--threads", "08"),
+                            ("--log-keep", "05")):
+            with self.subTest(flag=flag, value=value):
+                r = self.run_serve(flag, value)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("leading zero", r.stderr)
+                self.assertIn(f"serve.sh: {flag}", r.stderr)
+
+    def test_missing_and_option_looking_values_are_rejected(self):
+        for flag in ("--port", "--host", "--model", "--n-max", "--cache",
+                     "--threads", "--start-timeout", "--api-key-file",
+                     "--api-key-env", "--log-keep"):
+            for args in ((flag,), (flag, "")):
+                r = self.run_serve(*args)
+                self.assertEqual(r.returncode, 1, (args, r.stderr))
+                self.assertIn(f"serve.sh: {flag} needs", r.stderr)
+            r = self.run_serve(flag, "--json", "--dry-run", "--model", self.model.as_posix())
+            self.assertEqual(r.returncode, 1, (flag, r.stderr))
+            self.assertIn(f"serve.sh: {flag} needs", r.stderr)
+
+    def test_bad_load_report_env_rejected(self):
+        r = self.run_serve("--dry-run", "--model", self.model.as_posix(),
+                           env={"QWEN4_LOAD_REPORT_SECS": "09"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("QWEN4_LOAD_REPORT_SECS", r.stderr)
+
+    def test_same_second_retry_creates_distinct_logs(self):
+        r = self.run_serve("32k", "--no-bs", "--cache", "300", "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        logs = list((self.tmp / "logs").glob("serve3060_*.log"))
+        self.assertGreaterEqual(len(logs), 2)
+        self.assertEqual(len(logs), len({p.name for p in logs}))
+
+    def test_custom_window_oom_clamps_to_16384(self):
+        script = self.make_custom_serve("small 20000 f16 1 0 256 0 0 0\n")
+        r = self.run_serve_script(script, "--no-bs", "--model", self.model.as_posix(),
+                                  "--port", str(self.port))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("stepping the window down to 16,384", r.stdout)
+        self.assertNotIn("3,616", r.stdout)
+
+    def test_latest_copy_fallback_warns(self):
+        self.write_stub("ln", "#!/bin/sh\nexit 1\n")
+        r = self.run_serve("32k", "--no-bs", "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue((self.tmp / "logs" / "latest.log").is_file())
+        self.assertIn("snapshot", r.stdout)
+
+    def test_dry_run_json_escapes_control_bytes(self):
+        self.write_stub("nvidia-smi", "#!/bin/sh\nprintf 'NVIDIA \"RTX\" \x013060, 12288, 10600\\n'\n")
+        r = self.run_serve("--dry-run", "--json", "--stock", "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["gpu"], 'NVIDIA "RTX" \x013060')
+
+    def test_ipv6_port_probe_matches_host(self):
+        if os.name == "nt":
+            self.skipTest("IPv6 /dev/tcp probe is POSIX-only")
+        try:
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            sock.bind(("::1", 0))
+            sock.listen(1)
+            port = sock.getsockname()[1]
+        except OSError as exc:
+            self.skipTest(f"IPv6 loopback unavailable: {exc}")
+        with sock:
+            self.write_stub("curl", "#!/bin/sh\ncat >/dev/null 2>&1 || true\nexit 0\n")
+            r = self.run_serve("--host", "::1", "--model", self.model.as_posix(),
+                               "--port", str(port))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn(f"port {port} is already taken", r.stderr)
 
     def test_remote_host_with_api_key_has_no_warning(self):
         keyfile = self.tmp / "api_key.txt"

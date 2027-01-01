@@ -36,6 +36,7 @@ def make_serve_tree(tmp, text):
     shutil.copy(ROOT / "rtx-3060" / "serve.sh", rtx / "serve.sh")
     shutil.copy(ROOT / "rtx-3060" / "card.conf", rtx / "card.conf")
     shutil.copy(ROOT / "rtx-3060" / "moe-cache.sh", rtx / "moe-cache.sh")
+    shutil.copy(ROOT / "rtx-3060" / "lib.sh", rtx / "lib.sh")
     shutil.copy(ROOT / "rtx-3060" / "env.sh", rtx / "env.sh")
     shutil.copy(ROOT / "rtx-3060" / "draft_vocab.txt", rtx / "draft_vocab.txt")
     (rtx / "presets.conf").write_text(text, encoding="utf-8")
