@@ -10,10 +10,17 @@ import time
 import unittest
 from pathlib import Path
 
+import presets
 import smoke
 
 ROOT = Path(__file__).resolve().parent.parent
 SMOKE = ROOT / "smoke.py"
+SHARED_PRESETS = presets.load_presets()
+PRESET_NAMES = presets.names(SHARED_PRESETS)
+DEFAULT_PRESET = presets.default(SHARED_PRESETS)
+OTHER_PRESET = next((p for p in SHARED_PRESETS if p["name"] != DEFAULT_PRESET["name"]), DEFAULT_PRESET)
+FAST_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] > 0), None)
+SLOW_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] <= 0), None)
 
 FAKE_SERVE_PY = r'''import http.server
 import json
@@ -79,7 +86,7 @@ if mode != "no_health":
         print(f"bind failed: {e}", flush=True)
         sys.exit(3)
 if mode != "no_serving":
-    print(f"serving qwen4-35b-a3b at http://127.0.0.1:{port}/v1 (OpenAI compatible), window 32,768",
+    print(f"serving qwen4-35b-a3b at http://127.0.0.1:{port}/v1 (OpenAI compatible)",
           flush=True)
 while True:
     time.sleep(0.2)
@@ -142,8 +149,10 @@ class SmokeTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         shutil.copy(SMOKE, self.root / "smoke.py")
+        shutil.copy(ROOT / "presets.py", self.root / "presets.py")
         shutil.copy(ROOT / "proctree.py", self.root / "proctree.py")
         (self.root / "rtx-3060").mkdir()
+        shutil.copy(ROOT / "rtx-3060" / "presets.conf", self.root / "rtx-3060" / "presets.conf")
         (self.root / "rtx-3060" / "fake_serve.py").write_text(FAKE_SERVE_PY, encoding="utf-8")
         self.serve_sh = self.root / "rtx-3060" / "serve.sh"
         py = shlex.quote(Path(sys.executable).as_posix())
@@ -189,8 +198,10 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(list(self.tempbox.iterdir()), [],
                          "smoke.py left its temporary log directory behind")
 
-    def test_parse_accepts_64k_preset(self):
-        self.assertEqual(smoke.parse_args(["--preset", "64k"]).preset, "64k")
+    def test_parse_accepts_shared_presets(self):
+        self.assertEqual(smoke.parse_args([]).preset, DEFAULT_PRESET["name"])
+        for name in PRESET_NAMES:
+            self.assertEqual(smoke.parse_args(["--preset", name]).preset, name)
 
     def test_help_and_validation(self):
         r = self.run_smoke("--help")
@@ -198,10 +209,11 @@ class SmokeTest(unittest.TestCase):
         for text in ("Usage:", "--preset", "--port", "--runs", "--uncensored",
                      "--fast-prefill", "--model", "--timeout", "--json"):
             self.assertIn(text, r.stdout)
+        for name in PRESET_NAMES:
+            self.assertIn(name, r.stdout)
         cases = [
             (("--preset",), "--preset needs a name"),
-            (("--preset", "128k"), "--preset must be one of"),
-            (("--preset", "256k", "--fast-prefill"), "--fast-prefill works only with the 32k preset"),
+            (("--preset", "not-a-preset"), "--preset must be one of"),
             (("--port", "0"), "--port must be 1 to 65535"),
             (("--port", "abc"), "--port takes a whole number"),
             (("--runs", "0"), "--runs must be at least 1"),
@@ -210,6 +222,9 @@ class SmokeTest(unittest.TestCase):
             (("--bogus",), "unknown argument --bogus"),
             (("extra",), "unexpected argument extra"),
         ]
+        if FAST_PRESET and SLOW_PRESET:
+            cases.append((("--preset", SLOW_PRESET["name"], "--fast-prefill"),
+                          presets.fast_prefill_message(SHARED_PRESETS)))
         for argv, expected in cases:
             r = self.run_smoke(*argv)
             self.assertEqual(r.returncode, 1, (argv, r.stderr))
@@ -220,18 +235,19 @@ class SmokeTest(unittest.TestCase):
 
     def test_success_text_runs_probe_and_cleans_up(self):
         port = free_port()
-        r = self.run_smoke("--preset", "256k", "--port", str(port), "--runs", "2",
+        p = OTHER_PRESET
+        r = self.run_smoke("--preset", p["name"], "--port", str(port), "--runs", "2",
                            "--uncensored", "--model", "m.gguf", "--timeout", "10")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"smoke   ok: http://127.0.0.1:{port}", r.stdout)
-        self.assertIn("preset  256k, 2 runs, median 60.0 tok/s", r.stdout)
+        self.assertIn(f"preset  {p['name']}, 2 runs, median 60.0 tok/s", r.stdout)
         self.assertIn("build   fake build", r.stdout)
         self.assertIn("gpu     Fake GPU", r.stdout)
         self.assertEqual(r.stderr, "")
         self.assertEqual(json.loads(self.probe_args.read_text(encoding="utf-8")),
                          [f"http://127.0.0.1:{port}", "--runs", "2", "--json"])
         serve_args = json.loads(self.serve_args.read_text(encoding="utf-8"))
-        for token in ("256k", "--uncensored", "--model", "m.gguf", "--port", str(port)):
+        for token in (p["name"], "--uncensored", "--model", "m.gguf", "--port", str(port)):
             self.assertIn(token, serve_args)
         self.assertNotIn("--no-mtp", serve_args)
         self.assertNotIn("--fast-prefill", serve_args)
@@ -239,15 +255,18 @@ class SmokeTest(unittest.TestCase):
         self.assert_clean()
 
     def test_json_output_is_one_object(self):
+        if FAST_PRESET is None:
+            self.skipTest("no shared preset supports --fast-prefill")
         port = free_port()
-        r = self.run_smoke("--fast-prefill", "--json", "--port", str(port), "--timeout", "10")
+        r = self.run_smoke("--preset", FAST_PRESET["name"], "--fast-prefill", "--json",
+                           "--port", str(port), "--timeout", "10")
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.strip().splitlines()
         self.assertEqual(len(lines), 1, r.stdout)
         data = json.loads(lines[0])
         self.assertTrue(data["ok"])
         self.assertEqual(data["url"], f"http://127.0.0.1:{port}")
-        self.assertEqual(data["preset"], "32k")
+        self.assertEqual(data["preset"], FAST_PRESET["name"])
         self.assertEqual(data["runs"], 1)
         self.assertFalse(data["uncensored"])
         self.assertTrue(data["fast_prefill"])
@@ -264,6 +283,18 @@ class SmokeTest(unittest.TestCase):
         serve_args = json.loads(self.serve_args.read_text(encoding="utf-8"))
         self.assertEqual(serve_args[serve_args.index("--model") + 1], "-h")
         self.assert_dead(self.server_pid())
+
+    def test_custom_preset_default_flows_to_serve(self):
+        (self.root / "rtx-3060" / "presets.conf").write_text(
+            "custom 4096 f16 2 0 1000 0 0\n", encoding="utf-8")
+        port = free_port()
+        r = self.run_smoke("--port", str(port), "--timeout", "10")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("preset  custom, 1 run, median 60.0 tok/s", r.stdout)
+        serve_args = json.loads(self.serve_args.read_text(encoding="utf-8"))
+        self.assertIn("custom", serve_args)
+        self.assert_dead(self.server_pid())
+        self.assert_clean()
 
     def test_exit_before_ready_reports_log_tail(self):
         r = self.run_smoke("--port", str(free_port()), "--timeout", "10",

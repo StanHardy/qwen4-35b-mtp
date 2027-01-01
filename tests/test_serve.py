@@ -8,9 +8,21 @@ import time
 import unittest
 from pathlib import Path
 
+import presets
+
 ROOT = Path(__file__).resolve().parent.parent
 SERVE = ROOT / "rtx-3060" / "serve.sh"
 BASH = shutil.which("bash") or "bash"
+SHARED_PRESETS = presets.load_presets()
+DEFAULT_PRESET = presets.default(SHARED_PRESETS)
+FAST_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] > 0), None)
+SLOW_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] <= 0), None)
+
+
+def env_log_first_line(p):
+    if p["draft_ub"]:
+        return f"# QWEN4_DRAFT_UB={p['draft_ub']} source rtx-3060/env.sh deep"
+    return "# source rtx-3060/env.sh short"
 
 LLAMA_SERVER_STUB = """#!/bin/sh
 case "${1:-}" in
@@ -97,6 +109,9 @@ class ServeTest(unittest.TestCase):
                         path.as_posix()], capture_output=True, text=True, timeout=15)
 
     def run_serve(self, *args, env=None):
+        return self.run_serve_script(SERVE, *args, env=env)
+
+    def run_serve_script(self, script, *args, env=None):
         e = dict(os.environ)
         e["PATH"] = str(self.bin) + os.pathsep + e.get("PATH", "")
         e["LLAMA_SERVER"] = (self.bin / "llama-server").as_posix()
@@ -105,8 +120,15 @@ class ServeTest(unittest.TestCase):
         e["STUB_ENV_LOG"] = (self.tmp / "env.log").as_posix()
         e["STUB_ARGS"] = (self.tmp / "args.log").as_posix()
         e.update(env or {})
-        return subprocess.run([BASH, SERVE.as_posix(), *args], capture_output=True,
+        return subprocess.run([BASH, script.as_posix(), *args], capture_output=True,
                               text=True, timeout=60, env=e, cwd=str(ROOT))
+
+    def make_custom_serve(self, presets_text):
+        rtx = self.tmp / "custom" / "rtx-3060"
+        rtx.mkdir(parents=True, exist_ok=True)
+        shutil.copy(SERVE, rtx / "serve.sh")
+        (rtx / "presets.conf").write_text(presets_text, encoding="utf-8")
+        return rtx / "serve.sh"
 
     def clean_env(self):
         e = {k: v for k, v in os.environ.items()
@@ -122,6 +144,53 @@ class ServeTest(unittest.TestCase):
         for flag in ("min(nproc, 8)", "--fast-prefill", "--dry-run", "--json", "--start-timeout",
                      "--api-key-file", "--api-key-env", "--log-keep"):
             self.assertIn(flag, r.stdout)
+        for name in presets.names(SHARED_PRESETS):
+            self.assertIn(name, r.stdout)
+
+    def test_empty_shared_presets_exits_cleanly(self):
+        script = self.make_custom_serve("# no rows\n\n")
+        r = self.run_serve_script(script, "--help")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("has no presets", r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_custom_shared_presets_default_and_fast_prefill_batch(self):
+        script = self.make_custom_serve(
+            "# custom shared table\n"
+            "tiny 4096 f16 2 2048 1000 0 0\n"
+            "fastbig 8192 q4_0 1 2048 900 128 700\n")
+        r = self.run_serve_script(script, "--stock", "--dry-run", "--json",
+                                  "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["preset"], "tiny")
+        self.assertEqual((data["ctx"], data["kv"], data["n_max"], data["cache_mib"]),
+                         (4096, "f16", 2, 1000))
+        cmd = data["command"]
+        self.assertEqual((cmd.count("-b"), cmd.count("-ub")), (1, 1))
+        self.assertEqual(cmd[cmd.index("-b") + 1], "2048")
+        self.assertEqual(cmd[cmd.index("-ub") + 1], "2048")
+        r = self.run_serve_script(script, "fastbig", "--stock", "--fast-prefill", "--dry-run", "--json",
+                                  "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["preset"], "fastbig")
+        self.assertEqual(data["cache_mib"], 700)
+        cmd = data["command"]
+        self.assertEqual((cmd.count("-b"), cmd.count("-ub")), (1, 1))
+        self.assertEqual(cmd[cmd.index("-b") + 1], str(presets.FAST_PREFILL_BATCH))
+        self.assertEqual(cmd[cmd.index("-ub") + 1], str(presets.FAST_PREFILL_BATCH))
+
+    def test_custom_shared_presets_reject_malformed_unselected_row(self):
+        script = self.make_custom_serve(
+            "tiny 4096 f16 2 2048 1000 0 0\n"
+            "bad 8192 f16 nope 0 1000 0 0\n")
+        r = self.run_serve_script(script, "tiny", "--dry-run", "--json",
+                                  "--model", self.model.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("rtx-3060/presets.conf: line 2:", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
     def test_rejects_bad_option_values(self):
         for flag, value in (("--port", "0"), ("--port", "65536"), ("--n-max", "0"),
@@ -152,8 +221,10 @@ class ServeTest(unittest.TestCase):
                            "--port", str(self.port))
         self.assertEqual(r.returncode, 1, r.stderr)
         starts = (self.tmp / "starts.log").read_text().splitlines()
-        self.assertEqual(len(starts), 16)  # 1 + 14 cache steps + 1 window step
-        self.assertEqual(r.stdout.count("stepping the MoE cache down"), 14)
+        cache = DEFAULT_PRESET["cache"]
+        cache_steps = -(-(cache - 256) // 512) if cache > 256 else 0
+        self.assertEqual(len(starts), 1 + cache_steps + 1)  # first start + cache steps + 1 window step
+        self.assertEqual(r.stdout.count("stepping the MoE cache down"), cache_steps)
         self.assertEqual(r.stdout.count("stepping the window down"), 1)
         self.assertIn("stepping the MoE cache down to 256 MiB", r.stdout)
         self.assertIn("stepping the window down to 16,384", r.stdout)
@@ -161,7 +232,7 @@ class ServeTest(unittest.TestCase):
         logs = list((self.tmp / "logs").glob("*.log"))
         self.assertTrue(logs)
         first_line = logs[0].read_text(encoding="utf-8", errors="ignore").splitlines()[0]
-        self.assertEqual(first_line, "# source rtx-3060/env.sh short")
+        self.assertEqual(first_line, env_log_first_line(DEFAULT_PRESET))
 
     def test_bs_retry_does_not_consume_a_step(self):
         r = self.run_serve("--cache", "300", "--model", self.model.as_posix(),
@@ -184,72 +255,96 @@ class ServeTest(unittest.TestCase):
         r = self.run_serve("--dry-run", "--model", self.model.as_posix(),
                            "--port", str(self.port))
         self.assertEqual(r.returncode, 0, r.stderr)
+        p = DEFAULT_PRESET
+        expected_mode = "deep" if p["draft_ub"] else "short"
+        expected_switches = (f"QWEN4_DRAFT_UB={p['draft_ub']} source rtx-3060/env.sh deep"
+                             if p["draft_ub"] else "source rtx-3060/env.sh short")
         out = r.stdout
         for text in ("engine  ", "gpu     NVIDIA GeForce RTX 3060, 11,962 MiB free",
-                     f"model   {self.model.as_posix()}", "preset  32k", "window 32,768",
-                     "f16 cache", "MTP on (n-max 4)", "cache   7,424 MiB MoE cache",
-                     "mode    patched (rtx-3060/env.sh short)",
-                     "switches source rtx-3060/env.sh short", "command ",
-                     "--spec-type draft-mtp", "--moe-cache-mib 7424", "--parallel 1",
+                     f"model   {self.model.as_posix()}", f"preset  {p['name']}",
+                     f"window {p['ctx']:,}", f"{p['kv']} cache",
+                     f"MTP on (n-max {p['nmax']})", f"cache   {p['cache']:,} MiB MoE cache",
+                     f"mode    patched (rtx-3060/env.sh {expected_mode})",
+                     f"switches {expected_switches}", "command ",
+                     "--spec-type draft-mtp", f"--moe-cache-mib {p['cache']}", "--parallel 1",
                      "--fit off"):
             self.assertIn(text, out)
         self.assertFalse((self.tmp / "starts.log").exists())
         self.assertFalse((self.tmp / "logs").exists())
         self.assertFalse((self.tmp / "args.log").exists())
 
-    def test_64k_preset_dry_run_json(self):
-        r = self.run_serve("--dry-run", "--json", "64k", "--model", self.model.as_posix(),
-                           "--port", str(self.port))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        data = json.loads(r.stdout)
-        self.assertEqual(data["preset"], "64k")
-        self.assertEqual(data["ctx"], 65536)
-        self.assertEqual(data["kv"], "f16")
-        self.assertEqual(data["n_max"], 4)
-        self.assertEqual(data["cache_mib"], 5200)
-        self.assertIn("rtx-3060/env.sh deep", data["mode"])
-        cmd = data["command"]
-        self.assertEqual(cmd[cmd.index("--moe-cache-mib") + 1], "5200")
-        self.assertIn("-b", cmd)
-        self.assertIn("-ub", cmd)
-        self.assertFalse((self.tmp / "starts.log").exists())
+    def test_shared_presets_dry_run_json(self):
+        for p in SHARED_PRESETS:
+            with self.subTest(preset=p["name"]):
+                r = self.run_serve("--dry-run", "--json", p["name"], "--model", self.model.as_posix(),
+                                   "--port", str(self.port))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                data = json.loads(r.stdout)
+                self.assertEqual(data["preset"], p["name"])
+                self.assertEqual(data["ctx"], p["ctx"])
+                self.assertEqual(data["kv"], p["kv"])
+                self.assertEqual(data["n_max"], p["nmax"])
+                self.assertEqual(data["cache_mib"], p["cache"])
+                expected_mode = "deep" if p["draft_ub"] else "short"
+                self.assertIn(f"rtx-3060/env.sh {expected_mode}", data["mode"])
+                cmd = data["command"]
+                self.assertEqual(cmd[cmd.index("--moe-cache-mib") + 1], str(p["cache"]))
+                if p["batch"]:
+                    self.assertEqual(cmd[cmd.index("-b") + 1], str(p["batch"]))
+                    self.assertEqual(cmd[cmd.index("-ub") + 1], str(p["batch"]))
+                else:
+                    self.assertNotIn("-b", cmd)
+                    self.assertNotIn("-ub", cmd)
+                self.assertFalse((self.tmp / "starts.log").exists())
 
     def test_fast_prefill_dry_run_sets_cache_and_batch_args(self):
-        r = self.run_serve("--dry-run", "--fast-prefill", "--model", self.model.as_posix(),
+        if FAST_PRESET is None:
+            self.skipTest("no shared preset supports --fast-prefill")
+        p = FAST_PRESET
+        r = self.run_serve(p["name"], "--dry-run", "--fast-prefill", "--model", self.model.as_posix(),
                            "--port", str(self.port))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("cache   4,200 MiB MoE cache", r.stdout)
-        self.assertIn("--moe-cache-mib 4200", r.stdout)
-        self.assertIn("-b 4096", r.stdout)
-        self.assertIn("-ub 4096", r.stdout)
-        self.assertNotIn("--moe-cache-mib 7424", r.stdout)
+        self.assertIn(f"cache   {p['fast_cache']:,} MiB MoE cache", r.stdout)
+        self.assertIn(f"--moe-cache-mib {p['fast_cache']}", r.stdout)
+        self.assertIn(f"-b {presets.FAST_PREFILL_BATCH}", r.stdout)
+        self.assertIn(f"-ub {presets.FAST_PREFILL_BATCH}", r.stdout)
+        if p["fast_cache"] != p["cache"]:
+            self.assertNotIn(f"--moe-cache-mib {p['cache']}", r.stdout)
         self.assertFalse((self.tmp / "starts.log").exists())
         self.assertFalse((self.tmp / "logs").exists())
 
     def test_fast_prefill_shrinks_base_cache_with_free_vram(self):
-        r = self.run_serve("--dry-run", "--fast-prefill", "--model", self.model.as_posix(),
+        if FAST_PRESET is None:
+            self.skipTest("no shared preset supports --fast-prefill")
+        p = FAST_PRESET
+        r = self.run_serve(p["name"], "--dry-run", "--fast-prefill", "--model", self.model.as_posix(),
                            "--port", str(self.port), env={"STUB_FREE": "10600"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        # 4200 - (11962 - 10600) = 2838, rounded down to a 64 MiB step
-        self.assertIn("cache   2,816 MiB MoE cache", r.stdout)
-        self.assertIn("--moe-cache-mib 2816", r.stdout)
-        self.assertIn("-b 4096", r.stdout)
-        self.assertIn("-ub 4096", r.stdout)
+        # fast base - (11962 - 10600), rounded down to a 64 MiB step
+        expected = max(256, (p["fast_cache"] - (11962 - 10600)) // 64 * 64)
+        self.assertIn(f"cache   {expected:,} MiB MoE cache", r.stdout)
+        self.assertIn(f"--moe-cache-mib {expected}", r.stdout)
+        self.assertIn(f"-b {presets.FAST_PREFILL_BATCH}", r.stdout)
+        self.assertIn(f"-ub {presets.FAST_PREFILL_BATCH}", r.stdout)
 
     def test_fast_prefill_respects_explicit_cache(self):
-        r = self.run_serve("--dry-run", "--fast-prefill", "--cache", "4500",
+        if FAST_PRESET is None:
+            self.skipTest("no shared preset supports --fast-prefill")
+        r = self.run_serve(FAST_PRESET["name"], "--dry-run", "--fast-prefill", "--cache", "4500",
                            "--model", self.model.as_posix(), "--port", str(self.port))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--moe-cache-mib 4500", r.stdout)
-        self.assertIn("-b 4096", r.stdout)
-        self.assertIn("-ub 4096", r.stdout)
+        self.assertIn(f"-b {presets.FAST_PREFILL_BATCH}", r.stdout)
+        self.assertIn(f"-ub {presets.FAST_PREFILL_BATCH}", r.stdout)
 
     def test_fast_prefill_rejected_with_other_presets(self):
-        r = self.run_serve("256k", "--fast-prefill", "--dry-run",
+        if FAST_PRESET is None or SLOW_PRESET is None:
+            self.skipTest("needs one fast-prefill preset and one other preset")
+        r = self.run_serve(SLOW_PRESET["name"], "--fast-prefill", "--dry-run",
                            "--model", self.model.as_posix(), "--port", str(self.port))
         self.assertEqual(r.returncode, 1)
         self.assertIn("--fast-prefill", r.stderr)
-        self.assertIn("32k preset", r.stderr)
+        self.assertIn(f"{FAST_PRESET['name']} preset", r.stderr)
         self.assertFalse((self.tmp / "starts.log").exists())
 
     def test_ipv6_loopback_host_uses_bracketed_url(self):
@@ -291,17 +386,22 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(data["free_vram_mib"], 11962)
         self.assertEqual(data["model"], self.model.as_posix())
         self.assertEqual(data["url"], f"http://127.0.0.1:{self.port}")
-        self.assertEqual(data["preset"], "32k")
-        self.assertEqual(data["ctx"], 32768)
-        self.assertEqual(data["kv"], "f16")
+        p = DEFAULT_PRESET
+        self.assertEqual(data["preset"], p["name"])
+        self.assertEqual(data["ctx"], p["ctx"])
+        self.assertEqual(data["kv"], p["kv"])
         self.assertIs(data["mtp"], True)
-        self.assertEqual(data["n_max"], 4)
+        self.assertEqual(data["n_max"], p["nmax"])
         self.assertIsInstance(data["threads"], int)
-        self.assertEqual(data["cache_mib"], 7424)
+        self.assertEqual(data["cache_mib"], p["cache"])
         self.assertIs(data["fast_prefill"], False)
         self.assertIs(data["stock"], False)
-        self.assertEqual(data["mode"], "patched (rtx-3060/env.sh short)")
-        self.assertEqual(data["switches"], "source rtx-3060/env.sh short")
+        expected_mode = "deep" if p["draft_ub"] else "short"
+        self.assertEqual(data["mode"], f"patched (rtx-3060/env.sh {expected_mode})")
+        if p["draft_ub"]:
+            self.assertEqual(data["switches"], f"QWEN4_DRAFT_UB={p['draft_ub']} source rtx-3060/env.sh deep")
+        else:
+            self.assertEqual(data["switches"], "source rtx-3060/env.sh short")
         self.assertTrue(any("serving on 0.0.0.0 without a password" in w for w in data["warnings"]))
         self.assertEqual(data["host"], "0.0.0.0")
         self.assertEqual(data["port"], self.port)
@@ -473,7 +573,7 @@ class ServeTest(unittest.TestCase):
         latest = logs_dir / "latest.log"
         self.assertTrue(latest.is_file())
         self.assertTrue(os.path.samefile(latest, logs_dir / current_name))
-        self.assertIn("# source rtx-3060/env.sh short", latest.read_text(encoding="utf-8"))
+        self.assertIn(env_log_first_line(DEFAULT_PRESET), latest.read_text(encoding="utf-8"))
 
     def test_start_timeout_loading_feedback(self):
         r = self.run_serve("--no-bs", "--start-timeout", "2", "--model", self.model.as_posix(),

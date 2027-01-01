@@ -8,15 +8,15 @@ GPU; the unit tests use stubs and no GPU.
 
 Usage:
     python3 smoke.py
-    python3 smoke.py --preset 256k --runs 1 --json
+    python3 smoke.py --preset PRESET --runs 1 --json
     python3 smoke.py --uncensored --model qwen4/UD-IQ4_XS
 
 Options:
-    --preset NAME    32k (default), 64k, 256k, 512k or 1m
+    --preset NAME    {presets} (default {default})
     --port N         server port on 127.0.0.1 (default 8080)
     --runs N         timed probe runs after one warmup (default 1)
     --uncensored     serve the uncensored model
-    --fast-prefill   use serve.sh --fast-prefill (32k preset only)
+    --fast-prefill   use serve.sh --fast-prefill (fast-prefill preset: {fast_presets})
     --model PATH     pass PATH to serve.sh --model
     --timeout SECS   seconds to wait for the server to be ready (default 1800)
     --json           print one JSON result object to stdout
@@ -36,13 +36,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import presets
 import proctree
 
 ROOT = Path(__file__).resolve().parent
 SERVE = ROOT / "rtx-3060" / "serve.sh"
 PROBE = ROOT / "probe.py"
 BASH = shutil.which("bash") or "bash"
-PRESETS = ("32k", "64k", "256k", "512k", "1m")
+PRESET_DATA, PRESETS, DEFAULT_PRESET = presets.cli_setup("smoke.py")
 DEFAULT_PORT = 8080
 DEFAULT_RUNS = 1
 DEFAULT_TIMEOUT = 1800
@@ -54,7 +55,7 @@ class SmokeError(RuntimeError):
 
 @dataclass
 class Options:
-    preset: str = "32k"
+    preset: str = DEFAULT_PRESET
     port: int = DEFAULT_PORT
     runs: int = DEFAULT_RUNS
     uncensored: bool = False
@@ -117,8 +118,8 @@ def parse_args(argv):
             usage_error(f"unknown argument {a}")
         else:
             usage_error(f"unexpected argument {a}")
-    if opts.fast_prefill and opts.preset != "32k":
-        usage_error("--fast-prefill works only with the 32k preset")
+    if opts.fast_prefill and not presets.supports_fast_prefill(opts.preset, PRESET_DATA):
+        usage_error(presets.fast_prefill_message(PRESET_DATA))
     return opts
 
 
@@ -268,7 +269,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     opts = parse_args(argv)
     if opts.help_requested:
-        print(__doc__.strip())
+        print(presets.help_text(__doc__, PRESET_DATA))
         return
     try:
         result = run_smoke(opts)

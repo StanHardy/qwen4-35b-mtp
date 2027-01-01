@@ -7,18 +7,18 @@ The output is the paired difference, which is the number the card contract asks 
 
 Usage:
     python3 paired.py
-    python3 paired.py --preset 256k --port 8090 --runs 5
+    python3 paired.py --preset PRESET --port 8090 --runs 5
     python3 paired.py --uncensored --fast-prefill --json --json-out paired.json
     python3 paired.py --model qwen4/UD-IQ4_XS --json
     python3 paired.py --card cards/my-3060.md --by "@myhandle"
-    python3 paired.py --preset 256k --markdown --by "@myhandle"
+    python3 paired.py --preset PRESET --markdown --by "@myhandle"
 
 Options:
-    --preset NAME     32k (default), 64k, 256k, 512k or 1m
+    --preset NAME     {presets} (default {default})
     --port N          server port on 127.0.0.1 (default 8080)
     --runs N          timed probe runs per arm after one warmup (default 3)
     --uncensored      serve the uncensored model in both arms
-    --fast-prefill    use serve.sh --fast-prefill in both arms (32k preset only)
+    --fast-prefill    use serve.sh --fast-prefill in both arms (fast-prefill preset: {fast_presets})
     --model PATH      pass PATH to serve.sh --model in both arms
     --timeout SECS    seconds to wait for "serving" after each start (default 1800)
     --json            print one JSON result object to stdout
@@ -40,13 +40,14 @@ import tempfile
 import time
 from pathlib import Path
 
+import presets
 import proctree
 
 ROOT = Path(__file__).resolve().parent
 SERVE = ROOT / "rtx-3060" / "serve.sh"
 PROBE = ROOT / "probe.py"
 BASH = shutil.which("bash") or "bash"
-PRESETS = ("32k", "64k", "256k", "512k", "1m")
+PRESET_DATA, PRESETS, DEFAULT_PRESET = presets.cli_setup("paired.py")
 DEFAULT_PORT = 8080
 DEFAULT_RUNS = 3
 DEFAULT_TIMEOUT = 1800
@@ -59,7 +60,7 @@ class PairedError(RuntimeError):
 
 @dataclass
 class Options:
-    preset: str = "32k"
+    preset: str = DEFAULT_PRESET
     port: int = DEFAULT_PORT
     runs: int = DEFAULT_RUNS
     uncensored: bool = False
@@ -149,8 +150,8 @@ def parse_args(argv):
             usage_error(f"unknown argument {a}")
         else:
             usage_error(f"unexpected argument {a}")
-    if opts.fast_prefill and opts.preset != "32k":
-        usage_error("--fast-prefill works only with the 32k preset")
+    if opts.fast_prefill and not presets.supports_fast_prefill(opts.preset, PRESET_DATA):
+        usage_error(presets.fast_prefill_message(PRESET_DATA))
     if opts.markdown and opts.json_output:
         usage_error("use either --json or --markdown, not both")
     return opts
@@ -379,7 +380,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     opts = parse_args(argv)
     if opts.help_requested:
-        print(__doc__.strip())
+        print(presets.help_text(__doc__, PRESET_DATA))
         return
     try:
         baseline = run_arm(opts, mtp=False)

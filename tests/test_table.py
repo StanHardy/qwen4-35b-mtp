@@ -7,7 +7,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import presets
 import table
+
+ROOT = Path(__file__).resolve().parent.parent
 
 CARD = """---
 card: Test GPU
@@ -19,25 +22,6 @@ by: "@tester"
 ---
 A test note.
 """
-
-SERVE = """case $PRESET in
-  32k)  CTX=32768   KV=f16  DEF_NMAX=4 UB=''   DEF_CACHE=7424 DRAFT_UB='' ;;
-  64k)  CTX=65536   KV=f16  DEF_NMAX=4 UB=4096 DEF_CACHE=5200 DRAFT_UB=512 ;;
-  256k) CTX=262144  KV=q4_0 DEF_NMAX=2 UB=4096 DEF_CACHE=5200 DRAFT_UB=512 ;;
-  512k) CTX=557056  KV=q4_0 DEF_NMAX=2 UB=4096 DEF_CACHE=3150 DRAFT_UB=512 ;;
-  1m)   CTX=1048576 KV=q4_0 DEF_NMAX=2 UB=2048 DEF_CACHE=500  DRAFT_UB=128 ;;
-esac
-"""
-
-PRESET_TABLE = (
-    "| preset | window | KV cache | MTP n-max | MoE cache on the card |\n"
-    "|---|---|---|---|---|\n"
-    "| `./rtx-3060/serve.sh` (32k) | 32,768 | f16 | 4 | 7,424 MiB |\n"
-    "| `./rtx-3060/serve.sh 64k` | 65,536 | f16 | 4 | 5,200 MiB |\n"
-    "| `./rtx-3060/serve.sh 256k` | 262,144 | q4_0 | 2 | 5,200 MiB |\n"
-    "| `./rtx-3060/serve.sh 512k` | 557,056 | q4_0 | 2 | 3,150 MiB |\n"
-    "| `./rtx-3060/serve.sh 1m` | 1,048,576 | q4_0 | 2 | 500 MiB |"
-)
 
 
 def readme_for(table_text):
@@ -56,8 +40,9 @@ class TableTest(unittest.TestCase):
         (self.root / "cards").mkdir()
         self.readme = self.root / "README.md"
         (self.root / "rtx-3060").mkdir()
-        self.serve = self.root / "rtx-3060" / "serve.sh"
-        self.serve.write_text(SERVE, encoding="utf-8")
+        self.presets_file = self.root / "rtx-3060" / "presets.conf"
+        self.presets_file.write_text((ROOT / "rtx-3060" / "presets.conf").read_text(encoding="utf-8"),
+                                     encoding="utf-8")
         self.rtx_readme = self.root / "rtx-3060" / "README.md"
         self.write_synced_presets()
 
@@ -65,8 +50,23 @@ class TableTest(unittest.TestCase):
         (self.root / "cards" / name).write_text(text, encoding="utf-8")
 
     def write_synced_presets(self):
-        presets = table.load_presets(self.serve)
-        self.rtx_readme.write_text(preset_readme_for(table.preset_table(presets)), encoding="utf-8")
+        rows = table.load_presets(self.presets_file)
+        self.rtx_readme.write_text(preset_readme_for(table.preset_table(rows)), encoding="utf-8")
+
+    def change_default_cache(self):
+        data = presets.load_presets(self.presets_file)
+        old = data[0]["cache"]
+        new = old - 424
+        lines = self.presets_file.read_text(encoding="utf-8").splitlines()
+        for i, line in enumerate(lines):
+            if line.strip() and not line.lstrip().startswith("#"):
+                parts = line.split()
+                if parts[0] == data[0]["name"]:
+                    parts[5] = str(new)
+                    lines[i] = " ".join(parts)
+                    break
+        self.presets_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return old, new
 
     def call_main(self, argv):
         out, err = io.StringIO(), io.StringIO()
@@ -122,7 +122,9 @@ class TableTest(unittest.TestCase):
 
     def test_check_rejects_stale_preset_table(self):
         self.write_synced_readme()
-        self.rtx_readme.write_text(self.rtx_readme.read_text().replace("7,424 MiB", "7,000 MiB"))
+        old = presets.default(presets.load_presets(self.presets_file))["cache"]
+        self.rtx_readme.write_text(self.rtx_readme.read_text().replace(
+            f"{old:,} MiB", f"{old - 424:,} MiB"))
         code, _, _ = self.call_main(["--check"])
         self.assertIn("rtx-3060/README.md: preset table is out of date", str(code))
 
@@ -138,11 +140,11 @@ class TableTest(unittest.TestCase):
         code, _, _ = self.call_main(["--check"])
         self.assertIn("rtx-3060/README.md needs preset-table:start before preset-table:end", str(code))
 
-    def test_check_rejects_missing_serve_script(self):
+    def test_check_rejects_missing_preset_file(self):
         self.write_synced_readme()
-        self.serve.unlink()
+        self.presets_file.unlink()
         code, _, _ = self.call_main(["--check"])
-        self.assertIn("rtx-3060/serve.sh not found", str(code))
+        self.assertIn("rtx-3060/presets.conf not found", str(code))
 
     def test_check_rejects_missing_rtx_readme(self):
         self.write_synced_readme()
@@ -150,13 +152,11 @@ class TableTest(unittest.TestCase):
         code, _, _ = self.call_main(["--check"])
         self.assertIn("rtx-3060/README.md not found", str(code))
 
-    def test_missing_preset_line_reports_serve_path(self):
+    def test_bad_preset_config_reports_source(self):
         self.write_synced_readme()
-        self.serve.write_text("case $PRESET in\n  32k) CTX=32768 KV=f16 DEF_NMAX=4 DEF_CACHE=7424 ;;\n"
-                              "  64k) CTX=65536 KV=f16 DEF_NMAX=4 DEF_CACHE=5200 ;;\nesac\n",
-                              encoding="utf-8")
+        self.presets_file.write_text("too few columns\n", encoding="utf-8")
         code, _, _ = self.call_main(["--check"])
-        self.assertIn("rtx-3060/serve.sh: can't find the 256k preset line", str(code))
+        self.assertIn("rtx-3060/presets.conf: line 1: expected 8 columns", str(code))
 
     def test_write_rejects_inverted_markers(self):
         self.write_card()
@@ -197,7 +197,24 @@ class TableTest(unittest.TestCase):
         self.assertNotIn("patched llama.cpp", text)
 
     def test_preset_table_rows(self):
-        self.assertEqual(table.preset_table(table.load_presets(self.serve)), PRESET_TABLE)
+        data = presets.load_presets(self.presets_file)
+        rows = table.preset_table(table.load_presets(self.presets_file)).splitlines()
+        self.assertEqual(len(rows), 2 + len(data))
+        self.assertEqual(rows[0], "| preset | window | KV cache | MTP n-max | MoE cache on the card |")
+        self.assertEqual(rows[1], "|---|---|---|---|---|")
+        for i, (p, row) in enumerate(zip(data, rows[2:])):
+            label = (f"`./rtx-3060/serve.sh` ({p['name']})" if i == 0
+                     else f"`./rtx-3060/serve.sh {p['name']}`")
+            self.assertEqual(row, f"| {label} | {p['ctx']:,} | {p['kv']} | {p['nmax']} | {p['cache']:,} MiB |")
+
+    def test_preset_table_default_follows_first_row(self):
+        self.presets_file.write_text(
+            "# custom shared table\n"
+            "alpha 1024 f16 2 0 100 0 0\n"
+            "beta 2048 q4_0 1 4096 200 0 0\n", encoding="utf-8")
+        rows = table.preset_table(table.load_presets(self.presets_file)).splitlines()
+        self.assertIn("| `./rtx-3060/serve.sh` (alpha) | 1,024 | f16 | 2 | 100 MiB |", rows)
+        self.assertIn("| `./rtx-3060/serve.sh beta` | 2,048 | q4_0 | 1 | 200 MiB |", rows)
 
     def test_write_preserves_readme_mode(self):
         self.write_synced_readme()
@@ -219,13 +236,13 @@ class TableTest(unittest.TestCase):
         self.assertIn("README.md: 1 card", out)
         self.assertIn("| 60.0 |", self.readme.read_text())
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["README.md", "cards", "rtx-3060"])
-        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()), ["README.md", "serve.sh"])
+        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()),
+                         ["README.md", "presets.conf"])
 
     def test_write_failure_leaves_both_readmes_unchanged(self):
         self.write_synced_readme()
         self.readme.write_text(self.readme.read_text().replace("| 60.0 |", "| 61.0 |"))
-        self.serve.write_text(self.serve.read_text().replace("DEF_CACHE=7424", "DEF_CACHE=7000"),
-                              encoding="utf-8")
+        self.change_default_cache()
         old_readme = self.readme.read_text()
         old_rtx = self.rtx_readme.read_text()
         real = tempfile.NamedTemporaryFile
@@ -244,13 +261,13 @@ class TableTest(unittest.TestCase):
         self.assertEqual(self.readme.read_text(), old_readme)
         self.assertEqual(self.rtx_readme.read_text(), old_rtx)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["README.md", "cards", "rtx-3060"])
-        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()), ["README.md", "serve.sh"])
+        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()),
+                         ["README.md", "presets.conf"])
 
     def test_replace_failure_rolls_back_first_readme(self):
         self.write_synced_readme()
         self.readme.write_text(self.readme.read_text().replace("| 60.0 |", "| 61.0 |"))
-        self.serve.write_text(self.serve.read_text().replace("DEF_CACHE=7424", "DEF_CACHE=7000"),
-                              encoding="utf-8")
+        self.change_default_cache()
         old_readme = self.readme.read_text()
         old_rtx = self.rtx_readme.read_text()
         real = os.replace
@@ -269,16 +286,19 @@ class TableTest(unittest.TestCase):
         self.assertEqual(self.readme.read_text(), old_readme)
         self.assertEqual(self.rtx_readme.read_text(), old_rtx)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["README.md", "cards", "rtx-3060"])
-        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()), ["README.md", "serve.sh"])
+        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()),
+                         ["README.md", "presets.conf"])
 
-    def test_write_updates_preset_table_from_serve(self):
+    def test_write_updates_preset_table_from_shared_source(self):
         self.write_synced_readme()
-        self.serve.write_text(self.serve.read_text().replace("DEF_CACHE=7424", "DEF_CACHE=7000"),
-                              encoding="utf-8")
+        self.change_default_cache()
         code, out, _ = self.call_main([])
         self.assertEqual(code, 0)
         self.assertIn("README.md: 1 card", out)
         text = self.rtx_readme.read_text(encoding="utf-8")
-        self.assertIn("| `./rtx-3060/serve.sh` (32k) | 32,768 | f16 | 4 | 7,000 MiB |", text)
-        self.assertNotIn("7,424 MiB", text)
-        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()), ["README.md", "serve.sh"])
+        p = presets.default(presets.load_presets(self.presets_file))
+        row = f"| `./rtx-3060/serve.sh` ({p['name']}) | {p['ctx']:,} | {p['kv']} | {p['nmax']} | {p['cache']:,} MiB |"
+        self.assertIn(row, text)
+        self.assertNotIn(f"{p['cache'] + 424:,} MiB", text)
+        self.assertEqual(sorted(p.name for p in (self.root / "rtx-3060").iterdir()),
+                         ["README.md", "presets.conf"])

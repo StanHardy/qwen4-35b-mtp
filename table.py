@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds the speed table in README.md from cards/ and the preset table in rtx-3060/README.md from rtx-3060/serve.sh.
+"""Builds the speed table in README.md from cards/ and the preset table in rtx-3060/README.md from rtx-3060/presets.conf.
 
 The parts between the speed-table and preset-table markers are generated, don't edit them by hand.
 
@@ -13,6 +13,8 @@ import re
 import sys
 import tempfile
 
+import presets as preset_config
+
 ROOT = pathlib.Path(__file__).resolve().parent
 README = ROOT / "README.md"
 START, END = "<!-- speed-table:start -->", "<!-- speed-table:end -->"
@@ -20,7 +22,6 @@ PSTART, PEND = "<!-- preset-table:start -->", "<!-- preset-table:end -->"
 KEYS = ("card", "baseline", "mtp", "n-max", "acceptance", "by")
 HEAD = ("| Card | Baseline tok/s | With MTP tok/s | Gain | n-max | Acceptance | Contributor |\n"
         "|---|---|---|---|---|---|---|")
-PRESETS = ("32k", "64k", "256k", "512k", "1m")
 
 
 def load(path):
@@ -69,48 +70,31 @@ def table(rows):
     return "\n".join(out)
 
 
-def load_presets(path):
-    """Read the preset case lines from serve.sh and return their defaults."""
+def presets_path():
+    return ROOT / preset_config.PRESETS_REL
+
+
+def load_presets(path=None):
+    """Load preset rows from the shared rtx-3060/presets.conf."""
+    label = preset_config.PRESETS_LABEL
+    path = presets_path() if path is None else pathlib.Path(path)
     if not path.is_file():
-        sys.exit("rtx-3060/serve.sh not found")
+        sys.exit(f"{label} not found")
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as e:
-        sys.exit(f"rtx-3060/serve.sh: can't read: {e}")
-    found = {}
-    for line in text.splitlines():
-        m = re.match(r"\s*(32k|64k|256k|512k|1m)\)\s*(.*)", line)
-        if not m:
-            continue
-        name, rest = m.groups()
-        fields = {}
-        for key in ("CTX", "KV", "DEF_NMAX", "DEF_CACHE"):
-            km = re.search(rf"\b{key}=(\S+)", rest)
-            if not km:
-                sys.exit(f"rtx-3060/serve.sh: the {name} preset has no {key}")
-            fields[key] = km.group(1).strip("'\"")
-        if name in found:
-            sys.exit(f"rtx-3060/serve.sh: duplicate {name} preset")
-        found[name] = fields
-    presets = []
-    for name in PRESETS:
-        if name not in found:
-            sys.exit(f"rtx-3060/serve.sh: can't find the {name} preset line")
-        f = found[name]
-        for key in ("CTX", "DEF_NMAX", "DEF_CACHE"):
-            if not re.fullmatch(r"\d+", f[key]):
-                sys.exit(f"rtx-3060/serve.sh: the {name} preset has a non-numeric {key}")
-        presets.append({"name": name, "ctx": int(f["CTX"]), "kv": f["KV"],
-                        "nmax": int(f["DEF_NMAX"]), "cache": int(f["DEF_CACHE"])})
-    return presets
+        return preset_config.load_presets(path)
+    except preset_config.PresetError as e:
+        sys.exit(f"{label}: {e}")
 
 
 def preset_table(presets):
     out = ["| preset | window | KV cache | MTP n-max | MoE cache on the card |",
            "|---|---|---|---|---|"]
+    default_name = presets[0]["name"] if presets else None
     for p in presets:
-        cmd = "./rtx-3060/serve.sh" if p["name"] == "32k" else f"./rtx-3060/serve.sh {p['name']}"
-        label = f"`{cmd}`" + (" (32k)" if p["name"] == "32k" else "")
+        if p["name"] == default_name:
+            label = f"`./rtx-3060/serve.sh` ({p['name']})"
+        else:
+            label = f"`./rtx-3060/serve.sh {p['name']}`"
         out.append(f"| {label} | {p['ctx']:,} | {p['kv']} | {p['nmax']} | {p['cache']:,} MiB |")
     return "\n".join(out)
 
@@ -139,8 +123,7 @@ def split_readme(readme):
 
 
 def rtx_paths():
-    base = ROOT / "rtx-3060"
-    return base / "README.md", base / "serve.sh"
+    return ROOT / "rtx-3060" / "README.md", presets_path()
 
 
 def read_rtx_readme(path):
@@ -240,11 +223,11 @@ def main(argv=None):
     readme = read_readme()
     before, middle, after = split_readme(readme)
     wanted = f"\n{table(rows)}\n"
-    rtx_readme_path, serve_path = rtx_paths()
-    presets = load_presets(serve_path)
+    rtx_readme_path, preset_file = rtx_paths()
+    preset_rows = load_presets(preset_file)
     rtx_readme = read_rtx_readme(rtx_readme_path)
     pbefore, pmiddle, pafter = split_markers(rtx_readme, PSTART, PEND, "rtx-3060/README.md", "preset-table")
-    wanted_presets = f"\n{preset_table(presets)}\n"
+    wanted_presets = f"\n{preset_table(preset_rows)}\n"
     if argv:
         if middle != wanted:
             sys.exit("README.md: speed table is out of date, run python3 table.py")

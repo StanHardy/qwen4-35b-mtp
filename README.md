@@ -109,7 +109,7 @@ python3 probe.py               # terminal 2
 python3 probe.py --prompt "Explain what a hash table is." --runs 5
 ```
 
-Keep the card and the window fixed between the two runs, that pairing is the whole method. `python3 table.py` rebuilds the Gain-column speed table above from [cards/rtx-3060.md](cards/rtx-3060.md) and the preset table in [rtx-3060/README.md](rtx-3060/README.md#run-it) from `rtx-3060/serve.sh`.
+Keep the card and the window fixed between the two runs, that pairing is the whole method. `python3 table.py` rebuilds the Gain-column speed table above from [cards/rtx-3060.md](cards/rtx-3060.md) and the preset table in [rtx-3060/README.md](rtx-3060/README.md#run-it) from `rtx-3060/presets.conf`.
 
 `depth.py` does the same deeper in the window: each depth you pass is one request with exactly that many tokens of llama.cpp's own source as the prompt and 256 tokens out. It takes the prompt from the llama.cpp tree your llama-server was built in, or from `--corpus PATH`. `--json` prints one JSON object per depth with the same fields as `--out`. A 1M-deep prompt can take close to an hour to prefill.
 

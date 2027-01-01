@@ -2,20 +2,17 @@
 # serve.sh: Qwen4-35B-A3B on a 12 GB RTX 3060 with the patched llama.cpp from rtx-3060/build.sh, MTP on. The experts
 # live in system RAM and the MoE cache keeps the ones in use on the card, so it needs about 32 GB of RAM.
 #
-#   ./rtx-3060/serve.sh           32k: 32,768 window, f16 cache, MTP n-max 4, the fastest chat (the default)
-#   ./rtx-3060/serve.sh 64k       65,536 window, f16 cache, MTP n-max 4, for 64K agents
-#   ./rtx-3060/serve.sh 256k      262,144 window, q4_0 cache, MTP n-max 2
-#   ./rtx-3060/serve.sh 512k      557,056 window (a 524,288-token prompt and room to answer), q4_0 cache, MTP n-max 2
-#   ./rtx-3060/serve.sh 1m        1,048,576 window, q4_0 cache, MTP n-max 2
+#   ./rtx-3060/serve.sh           serve the default preset (first row of rtx-3060/presets.conf)
+#   ./rtx-3060/serve.sh PRESET    serve a preset from rtx-3060/presets.conf (listed by --help)
 #   ./rtx-3060/serve.sh --uncensored   the uncensored model with any preset (./rtx-3060/download.sh --uncensored gets it)
 #   ./rtx-3060/serve.sh --stock   the same preset with every switch off (LLAMA_SERVER=<stock llama-server> runs stock)
-#   ./rtx-3060/serve.sh --fast-prefill  32k: base 4,200 MiB MoE cache (shrinks with free VRAM) and -b/-ub 4096 for faster long prompts
+#   ./rtx-3060/serve.sh --fast-prefill  use the fast-prefill MoE cache and batch size on a preset that supports it
 #   ./rtx-3060/serve.sh --dry-run  print the resolved settings and full command, then exit without starting
 #   ./rtx-3060/serve.sh --dry-run --json  same settings as one JSON object for scripts
 #
 # Options: --uncensored, --stock, --no-mtp, --n-max N, --threads N (default min(nproc, 8)), --no-bs, --cache MIB (the MoE cache on
-#          the card, sized to the free VRAM by default), --fast-prefill (32k preset only: base cache 4,200 MiB, shrunk
-#          with free VRAM unless --cache is given, plus -b/-ub 4096 before extra args), --dry-run, --json (with --dry-run),
+#          the card, sized to the free VRAM by default), --fast-prefill (on presets with a fast-prefill cache: that base cache
+#          shrinks with free VRAM unless --cache is given, plus the fast-prefill batch size before extra args), --dry-run, --json (with --dry-run),
 #          --start-timeout SECS (default 1800), --api-key-file PATH, --api-key-env VAR, --log-keep N (default 10),
 #          --host H (default 127.0.0.1), --port N (default 8080), --model PATH (a quant's folder or its first .gguf shard),
 #          -- <more llama-server args>
@@ -50,7 +47,8 @@ in_range() {
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 REF_FREE=11962
-PRESET=32k STOCK=0 MTP=1 NMAX='' CACHE='' THREADS='' BSAMP=1 FAST=0 DRYRUN=0 JSONOUT=0 HOST=127.0.0.1 PORT=8080
+FAST_BATCH=4096
+PRESET='' STOCK=0 MTP=1 NMAX='' CACHE='' THREADS='' BSAMP=1 FAST=0 DRYRUN=0 JSONOUT=0 HOST=127.0.0.1 PORT=8080
 UNCENSORED=0 START_TIMEOUT=1800 API_KEY_FILE='' API_KEY_ENV=''
 LOG_KEEP=${QWEN4_LOG_KEEP:-10}
 LOAD_REPORT=${QWEN4_LOAD_REPORT_SECS:-15}
@@ -59,9 +57,77 @@ MODEL=${QWEN4_MODEL:-$ROOT/qwen4/UD-IQ4_XS}
 NAME=qwen4-35b-a3b GET='./rtx-3060/download.sh' PICKED=''
 LOGDIR=${QWEN4_LOG_DIR:-$HOME/.cache/qwen4-35b-mtp}
 
+# presets.conf: whitespace-separated rows; comments and blank lines are ignored; the first row is the default
+PRESETS_FILE="$HERE/presets.conf"
+[ -r "$PRESETS_FILE" ] || die "can't read $PRESETS_FILE"
+PRESET_NAMES=() PRESET_CTX=() PRESET_KV=() PRESET_NMAX=() PRESET_BATCH=()
+PRESET_CACHE=() PRESET_DUB=() PRESET_FAST=()
+read_presets() {
+  local line=0 name ctx kv nmax batch cache dub fast rest seen=' ' v
+  while IFS=$' \t\r' read -r name ctx kv nmax batch cache dub fast rest || [ -n "$name$ctx$kv$nmax$batch$cache$dub$fast$rest" ]; do
+    line=$((line + 1))
+    case $name in ''|\#*) continue ;; esac
+    fast=${fast%$'\r'}
+    case $rest in '') ;; *) die "rtx-3060/presets.conf: line $line: expected 8 columns" ;; esac
+    case $name in *[!A-Za-z0-9_.-]*|[!A-Za-z0-9]*) die "rtx-3060/presets.conf: line $line: bad preset name $name" ;; esac
+    case " $seen " in *" $name "*) die "rtx-3060/presets.conf: line $line: duplicate preset $name" ;; esac
+    seen="$seen$name "
+    case $kv in ''|*[!A-Za-z0-9_.-]*) die "rtx-3060/presets.conf: line $line: bad kv value $kv for $name" ;; esac
+    for v in "$ctx" "$nmax" "$batch" "$cache" "$dub" "$fast"; do
+      case $v in ''|*[!0-9]*) die "rtx-3060/presets.conf: line $line: expected 8 columns and whole numbers" ;; esac
+    done
+    [ "$ctx" -gt 0 ] && [ "$nmax" -gt 0 ] || die "rtx-3060/presets.conf: line $line: ctx and nmax must be greater than 0"
+    PRESET_NAMES+=("$name") PRESET_CTX+=("$ctx") PRESET_KV+=("$kv") PRESET_NMAX+=("$nmax")
+    PRESET_BATCH+=("$batch") PRESET_CACHE+=("$cache") PRESET_DUB+=("$dub") PRESET_FAST+=("$fast")
+  done < "$PRESETS_FILE"
+  [ "${#PRESET_NAMES[@]}" -gt 0 ] || die "rtx-3060/presets.conf has no presets"
+}
+read_presets
+preset_exists() {
+  local want=$1 name
+  for name in "${PRESET_NAMES[@]}"; do
+    [ "$name" = "$want" ] && return 0
+  done
+  return 1
+}
+load_preset() {
+  local want=$1 i
+  for i in "${!PRESET_NAMES[@]}"; do
+    [ "${PRESET_NAMES[$i]}" = "$want" ] || continue
+    CTX=${PRESET_CTX[$i]} KV=${PRESET_KV[$i]} DEF_NMAX=${PRESET_NMAX[$i]}
+    DEF_CACHE=${PRESET_CACHE[$i]} FAST_CACHE=${PRESET_FAST[$i]}
+    [ "${PRESET_BATCH[$i]}" = 0 ] && UB='' || UB=${PRESET_BATCH[$i]}
+    [ "${PRESET_DUB[$i]}" = 0 ] && DRAFT_UB='' || DRAFT_UB=${PRESET_DUB[$i]}
+    return 0
+  done
+  die "rtx-3060/presets.conf: unknown preset $want"
+}
+fast_preset_info() {
+  local i
+  for i in "${!PRESET_NAMES[@]}"; do
+    if [ "${PRESET_FAST[$i]}" -gt 0 ]; then
+      FAST_PRESET_NAME=${PRESET_NAMES[$i]} FAST_PRESET_CACHE=${PRESET_FAST[$i]}
+      return 0
+    fi
+  done
+  return 1
+}
+show_help() {
+  sed -n '2,/^set -u -o pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+  printf '\nPresets from rtx-3060/presets.conf (first row is the default):\n'
+  local i
+  for i in "${!PRESET_NAMES[@]}"; do
+    printf '  %-5s %s window, %s cache, MTP n-max %s' "${PRESET_NAMES[$i]}" "$(num "${PRESET_CTX[$i]}")" "${PRESET_KV[$i]}" "${PRESET_NMAX[$i]}"
+    [ "${PRESET_FAST[$i]}" -gt 0 ] && printf ', fast-prefill cache %s MiB' "$(num "${PRESET_FAST[$i]}")"
+    [ "${PRESET_NAMES[$i]}" = "$DEFAULT_PRESET" ] && printf ' (default)'
+    printf '\n'
+  done
+}
+DEFAULT_PRESET=${PRESET_NAMES[0]}
+PRESET=$DEFAULT_PRESET
+
 while [ $# -gt 0 ]; do
   case $1 in
-    32k|64k|256k|512k|1m) PRESET=$1 ;;
     --stock) STOCK=1 ;;
     --uncensored) UNCENSORED=1 NAME=qwen4-35b-a3b-uncensored GET='./rtx-3060/download.sh --uncensored' ;;
     --no-mtp) MTP=0 ;;
@@ -79,9 +145,12 @@ while [ $# -gt 0 ]; do
     --host) HOST=${2:?--host needs an address}; shift ;;
     --port) PORT=${2:?--port needs a number}; shift ;;
     --model) PICKED=${2:?--model needs a path}; shift ;;
-    -h|--help) sed -n '2,/^set -u -o pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) show_help; exit 0 ;;
     --) shift; EXTRA=("$@"); break ;;
-    *) die "unknown argument: $1 (see ./rtx-3060/serve.sh --help)" ;;
+    *)
+      if preset_exists "$1"; then PRESET=$1
+      else die "unknown argument: $1 (see ./rtx-3060/serve.sh --help)"
+      fi ;;
   esac
   shift
 done
@@ -90,16 +159,16 @@ done
 MODEL=${PICKED:-$MODEL}
 
 # preset: window, K/V type, n-max, batch, MoE cache MiB on a card with REF_FREE free, draft ubatch past 32K
-case $PRESET in
-  32k)  CTX=32768   KV=f16  DEF_NMAX=4 UB=''   DEF_CACHE=7424 DRAFT_UB='' ;;
-  64k)  CTX=65536   KV=f16  DEF_NMAX=4 UB=4096 DEF_CACHE=5200 DRAFT_UB=512 ;;
-  256k) CTX=262144  KV=q4_0 DEF_NMAX=2 UB=4096 DEF_CACHE=5200 DRAFT_UB=512 ;;
-  512k) CTX=557056  KV=q4_0 DEF_NMAX=2 UB=4096 DEF_CACHE=3150 DRAFT_UB=512 ;;
-  1m)   CTX=1048576 KV=q4_0 DEF_NMAX=2 UB=2048 DEF_CACHE=500  DRAFT_UB=128 ;;
-esac
+load_preset "$PRESET"
 if [ "$FAST" = 1 ]; then
-  [ "$PRESET" = 32k ] || die "--fast-prefill is tuned for the 32k preset (base cache 4200 MiB and -b/-ub 4096); for other presets pass --cache and -- directly"
-  DEF_CACHE=4200
+  if [ "$FAST_CACHE" -le 0 ]; then
+    if fast_preset_info; then
+      die "--fast-prefill is tuned for the $FAST_PRESET_NAME preset (base cache $FAST_PRESET_CACHE MiB and -b/-ub $FAST_BATCH); for other presets pass --cache and -- directly"
+    else
+      die "--fast-prefill isn't available: no preset in rtx-3060/presets.conf has a fast-prefill cache"
+    fi
+  fi
+  DEF_CACHE=$FAST_CACHE
 fi
 NMAX=${NMAX:-$DEF_NMAX}
 if [ -z "$THREADS" ]; then
@@ -239,8 +308,9 @@ fi
 SPEC=()
 [ "$MTP" = 1 ] && SPEC=(--spec-type draft-mtp --spec-draft-n-max "$NMAX")
 BATCH=()
-[ -n "$UB" ] && BATCH=(-b "$UB" -ub "$UB")
-[ "$FAST" = 1 ] && BATCH+=(-b 4096 -ub 4096)
+if [ "$FAST" = 1 ]; then BATCH=(-b "$FAST_BATCH" -ub "$FAST_BATCH")
+elif [ -n "$UB" ]; then BATCH=(-b "$UB" -ub "$UB")
+fi
 case $HOST in
   0.0.0.0|127.0.0.1|localhost|::) URL=http://127.0.0.1:$PORT ;;
   *:*) URL="http://[$HOST]:$PORT" ;;
@@ -318,7 +388,7 @@ if [ "$DRYRUN" = 1 ]; then
   say "model   $MODEL"
   say "url     $URL"
   say "preset  $PRESET, window $(num "$CTX"), $KV cache, MTP $([ "$MTP" = 1 ] && echo "on (n-max $NMAX)" || echo off), $THREADS threads"
-  say "cache   $(num "$CACHE") MiB MoE cache$([ "$FAST" = 1 ] && echo " (fast prefill: -b 4096 -ub 4096)")"
+  say "cache   $(num "$CACHE") MiB MoE cache$([ "$FAST" = 1 ] && echo " (fast prefill: -b $FAST_BATCH -ub $FAST_BATCH)")"
   say "mode    $(mode_cmd)"
   say "switches $(switches_cmd)"
   if [ -n "$API_KEY_FILE" ]; then
