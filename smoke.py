@@ -20,6 +20,7 @@ Options:
     --fast-prefill   use serve.sh --fast-prefill (fast-prefill preset: {fast_presets})
     --model PATH     pass PATH to serve.sh --model
     --timeout SECS   seconds to wait for the server to be ready (default 1800)
+    --probe-timeout SECS  seconds before probe.py times out (default 3600)
     --json           print one JSON result object to stdout
     -h, --help       show this help
 """
@@ -63,6 +64,7 @@ class Options:
     fast_prefill: bool = False
     model: object = None
     timeout: int = DEFAULT_TIMEOUT
+    probe_timeout: int = 3600
     json_output: bool = False
     help_requested: bool = False
 
@@ -95,7 +97,7 @@ def parse_args(argv):
             if value not in PRESETS:
                 usage_error(f"--preset must be one of {', '.join(PRESETS)}, not {value!r}")
             opts.preset = value
-        elif a in ("--port", "--runs", "--timeout", "--model"):
+        elif a in ("--port", "--runs", "--timeout", "--probe-timeout", "--model"):
             if not args:
                 usage_error(f"{a} needs a value")
             value = args.pop(0)
@@ -105,6 +107,16 @@ def parse_args(argv):
                 opts.runs = parse_number(a, value, 1)
             elif a == "--timeout":
                 opts.timeout = parse_number(a, value, 1)
+            elif a == "--probe-timeout":
+                try:
+                    number = int(value)
+                except ValueError:
+                    usage_error(f"--probe-timeout takes a whole number, not {value!r}")
+                if number < 1:
+                    usage_error("--probe-timeout must be at least 1")
+                if number > 86400:
+                    usage_error("--probe-timeout must be at most 86400")
+                opts.probe_timeout = number
             else:
                 opts.model = value
         elif a == "--uncensored":
@@ -157,6 +169,44 @@ def tail(text, lines=40):
     return kept or "(no output)"
 
 
+def read_new_log(path, offset):
+    """Read bytes added after offset; return (text, new_offset)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read()
+            new_offset = fh.tell()
+    except (OSError, ValueError):
+        return "", offset
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return text, new_offset
+
+
+def tail_file(path, lines, max_bytes=65536):
+    """Return up to the last lines of a file without reading the whole file."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            data = fh.read()
+            if start > 0:
+                fh.seek(start - 1)
+                previous = fh.read(1)
+            else:
+                previous = b"\n"
+    except OSError:
+        return ""
+    if lines <= 0:
+        return ""
+    if start > 0 and previous != b"\n":
+        newline = data.find(b"\n")
+        data = data[newline + 1:] if newline != -1 else b""
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(text.splitlines()[-lines:])
+
+
 def health_ok(port):
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
@@ -167,35 +217,36 @@ def health_ok(port):
 
 def wait_for_ready(log_path, proc, port, timeout):
     deadline = time.monotonic() + timeout
+    offset = 0
+    serving = False
     while time.monotonic() < deadline:
-        text = read_log(log_path)
-        serving = any(line.startswith("serving ") for line in text.splitlines())
+        text, offset = read_new_log(log_path, offset)
+        if text and any(line.startswith("serving ") for line in text.splitlines()):
+            serving = True
+        rc = proc.poll()
         if serving and health_ok(port):
             if proc.poll() is None:
                 return
             rc = proc.poll()
-            raise SmokeError(f"serve.sh exited with code {rc} before it was ready\n"
-                             f"--- serve.sh output ---\n{tail(text)}")
-        rc = proc.poll()
         if rc is not None:
             raise SmokeError(f"serve.sh exited with code {rc} before it was ready\n"
-                             f"--- serve.sh output ---\n{tail(text)}")
+                             f"--- serve.sh output ---\n{tail_file(log_path, 40) or '(no output)'}")
         time.sleep(0.05)
     raise SmokeError(f"serve.sh wasn't ready after {timeout:g} seconds\n"
-                     f"--- serve.sh output ---\n{tail(read_log(log_path))}")
+                     f"--- serve.sh output ---\n{tail_file(log_path, 40) or '(no output)'}")
 
 
-def stop_server(proc):
+def stop_server(proc, known_pids=()):
     """Stop serve.sh and its whole process tree; wait until the log file is free."""
-    return proctree.stop_popen(proc, timeout=8)
+    return proctree.stop_popen(proc, 8, known_pids=known_pids)
 
 
 def run_probe(opts):
     try:
         r = subprocess.run(probe_command(opts), cwd=str(ROOT), capture_output=True, text=True,
-                           timeout=opts.timeout)
+                           timeout=opts.probe_timeout)
     except subprocess.TimeoutExpired:
-        raise SmokeError(f"probe.py timed out after {opts.timeout} seconds")
+        raise SmokeError(f"probe.py timed out after {opts.probe_timeout} seconds")
     except OSError as e:
         raise SmokeError(f"can't run probe.py: {e}")
     if r.returncode != 0:
@@ -216,29 +267,25 @@ def run_smoke(opts):
     with tempfile.TemporaryDirectory() as td:
         log = Path(td) / "serve.log"
         cmd = serve_command(opts)
-        kwargs = {}
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        else:
-            kwargs["start_new_session"] = True
         with open(log, "wb") as fh:
             try:
-                proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=fh,
-                                        stderr=subprocess.STDOUT, **kwargs)
+                proc = proctree.start_popen(cmd, cwd=str(ROOT), stdout=fh,
+                                            stderr=subprocess.STDOUT)
             except OSError as e:
                 raise SmokeError(f"can't start serve.sh: {e}")
+        known = proctree.snapshot_descendants(proc.pid)
         failure = None
         data = None
         try:
             wait_for_ready(log, proc, opts.port, opts.timeout)
             data = run_probe(opts)
         except SmokeError as e:
-            text = read_log(log)
-            if text.strip() and "--- serve.sh output ---" not in str(e):
-                e = SmokeError(f"{e}\n--- serve.sh output ---\n{tail(text)}")
+            excerpt = tail_file(log, 40)
+            if excerpt.strip() and "--- serve.sh output ---" not in str(e):
+                e = SmokeError(f"{e}\n--- serve.sh output ---\n{excerpt}")
             failure = e
         finally:
-            stopped = stop_server(proc)
+            stopped = stop_server(proc, known)
         if not stopped:
             message = f"serve.sh did not stop after kill (pid {proc.pid})"
             raise SmokeError(f"{failure}; {message}" if failure else message)

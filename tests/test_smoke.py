@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import presets
 import smoke
@@ -348,13 +349,73 @@ class SmokeTest(unittest.TestCase):
         self.assert_clean()
 
     def test_probe_timeout_stops_server(self):
-        r = self.run_smoke("--port", str(free_port()), "--timeout", "1",
+        r = self.run_smoke("--port", str(free_port()), "--timeout", "10", "--probe-timeout", "1",
                            env={"FAKE_PROBE_MODE": "slow"})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("smoke.py: probe.py timed out after 1 seconds", r.stderr)
         self.assertIn("--- serve.sh output ---", r.stderr)
         self.assert_dead(self.server_pid())
         self.assert_clean()
+
+    def test_probe_timeout_is_separate_from_ready_timeout(self):
+        r = self.run_smoke("--port", str(free_port()), "--timeout", "2",
+                           "--probe-timeout", "1", env={"FAKE_PROBE_MODE": "slow"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("smoke.py: probe.py timed out after 1 seconds", r.stderr)
+        self.assertIn("--- serve.sh output ---", r.stderr)
+        self.assert_dead(self.server_pid())
+        self.assert_clean()
+
+    def test_probe_timeout_help_and_validation(self):
+        h = self.run_smoke("--help")
+        self.assertEqual(h.returncode, 0, h.stderr)
+        self.assertIn("--probe-timeout", h.stdout)
+        r = self.run_smoke("--probe-timeout", "0")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("smoke.py: --probe-timeout must be at least 1", r.stderr)
+        self.assertFalse(self.serve_args.exists())
+        self.assertFalse(self.probe_args.exists())
+
+    def test_tail_file_is_bounded(self):
+        log = self.root / "big.log"
+        log.write_text("".join(f"line {i}\n" for i in range(80000)), encoding="utf-8")
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read full log")):
+            self.assertEqual(smoke.tail_file(log, 2), "line 79998\nline 79999")
+        size = log.stat().st_size
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write("after\n")
+        self.assertEqual(smoke.read_new_log(log, size), ("after\n", log.stat().st_size))
+        self.assertEqual(smoke.read_new_log(log, log.stat().st_size), ("", log.stat().st_size))
+
+    def test_wait_for_ready_failure_reads_incrementally_and_tails(self):
+        log = self.root / "serve.log"
+        lines = ["serving qwen4-35b-a3b at http://127.0.0.1:8080/v1"]
+        lines += [f"line {i}" for i in range(5000)]
+        log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        proc = mock.Mock()
+        proc.poll.return_value = 3
+        with mock.patch.object(smoke, "health_ok", return_value=False), \
+             mock.patch.object(Path, "read_text", side_effect=AssertionError("read full log")):
+            with self.assertRaises(smoke.SmokeError) as cm:
+                smoke.wait_for_ready(log, proc, 8080, 1)
+        self.assertIn("exited with code 3", str(cm.exception))
+        self.assertIn("line 4999", str(cm.exception))
+        self.assertNotIn("line 100\n", str(cm.exception))
+
+    def test_cleanup_failure_reports_pid(self):
+        opts = smoke.parse_args(["--runs", "1"])
+        proc = mock.Mock(pid=4321)
+        with mock.patch.object(smoke.proctree, "start_popen", return_value=proc), \
+             mock.patch.object(smoke.proctree, "snapshot_descendants",
+                               return_value={4321}) as snap, \
+             mock.patch.object(smoke, "wait_for_ready"), \
+             mock.patch.object(smoke, "run_probe", return_value={"median_tok_s": 60.0}), \
+             mock.patch.object(smoke, "stop_server", return_value=False) as stop:
+            with self.assertRaises(smoke.SmokeError) as cm:
+                smoke.run_smoke(opts)
+        self.assertEqual(snap.call_args.args[0], proc.pid)
+        self.assertEqual(stop.call_args.args, (proc, {4321}))
+        self.assertIn("serve.sh did not stop after kill (pid 4321)", str(cm.exception))
 
     def test_probe_failures_stop_server(self):
         cases = [
