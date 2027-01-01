@@ -85,7 +85,15 @@ marker_matches() { # FILE WANT_SHA
 }
 
 write_marker() { # FILE SHA
-  printf '%s\t%s\t%s\t%s\n' "$2" "$(size "$1")" "$(mtime "$1")" "$1" > "$1.verified"
+  local marker="$1.verified" tmp="$1.verified.tmp.$$"
+  if ! printf '%s\t%s\t%s\t%s\n' "$2" "$(size "$1")" "$(mtime "$1")" "$1" > "$tmp"; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  if ! mv -f "$tmp" "$marker"; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
 }
 
 # the pinned files: shard 1 is the model, shard 2 the n-gram table, byte for byte the same in both repos
@@ -113,11 +121,25 @@ mkdir -p "$OUT" || die "can't write to $OUT"
 
 # the table: share the other model's copy when it's on this disk
 if [ ! -e "$TABLE" ] && [ "$(size "$OTHER")" = "$TABLE_SIZE" ]; then
-  if ln -L "$OTHER" "$TABLE" 2>/dev/null && [ "$TABLE" -ef "$OTHER" ]; then
-    say "table   shared with $OTHER, nothing to download"
-    rm -f "$TABLE.part"
+  TMP_TABLE="$TABLE.tmp.$$"
+  rm -f "$TMP_TABLE" 2>/dev/null || true
+  if ln -L "$OTHER" "$TMP_TABLE" 2>/dev/null && [ "$TMP_TABLE" -ef "$OTHER" ]; then
+    :
+  elif cp -f "$OTHER" "$TMP_TABLE" 2>/dev/null; then
+    :
   else
-    rm -f "$TABLE" 2>/dev/null
+    rm -f "$TMP_TABLE" 2>/dev/null || true
+    TMP_TABLE=''
+  fi
+  if [ -n "$TMP_TABLE" ]; then
+    if [ -e "$TABLE" ]; then
+      rm -f "$TMP_TABLE" 2>/dev/null || true
+    elif mv -f "$TMP_TABLE" "$TABLE" 2>/dev/null; then
+      say "table   shared with $OTHER, nothing to download"
+      rm -f "$TABLE.part"
+    else
+      rm -f "$TMP_TABLE" 2>/dev/null || true
+    fi
   fi
 fi
 
@@ -200,7 +222,7 @@ fetch_chunk() { # FILE SIZE INDEX PARTS (background worker; appends with --range
     curl -fL --range "$((start + have))-$end" --connect-timeout 20 --speed-limit 10000 --speed-time 60 -sS \
       "$URL/${file##*/}" 2>/dev/null | head -c $((expected - have + 1)) >> "$chunk" || true
     have=$(size "$chunk")
-    [ "$have" -le "$expected" ] || return 1
+    [ "$have" -le "$expected" ] || return 2
     if [ "$have" -lt "$expected" ] && [ "$have" = "$before" ]; then
       [ "$try" -lt 5 ] || return 1
       try=$((try + 1))
@@ -210,53 +232,90 @@ fetch_chunk() { # FILE SIZE INDEX PARTS (background worker; appends with --range
   [ "$have" = "$expected" ]
 }
 
+_parallel_cleanup() {
+  trap - INT TERM
+  local pid alive i=0
+  for pid in ${PARALLEL_PIDS[@]+"${PARALLEL_PIDS[@]}"}; do
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  done
+  while [ "$i" -lt 50 ]; do
+    alive=0
+    for pid in ${PARALLEL_PIDS[@]+"${PARALLEL_PIDS[@]}"}; do
+      kill -0 "$pid" 2>/dev/null && alive=1
+    done
+    [ "$alive" = 0 ] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  for pid in ${PARALLEL_PIDS[@]+"${PARALLEL_PIDS[@]}"}; do
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  exit 130
+}
+
 parallel_get() { # FILE SIZE [LABEL]
-  local file=$1 total=$2 label=${3:-${1##*/}} i pid rc=0 running
+  local file=$1 total=$2 label=${3:-${1##*/}} i pid code running
+  local ignored=0 transient=0 had_m=0 last_report
   local pids=() chunks=()
   local start_bytes start_secs
   range_ok "$file" || return 1
   start_bytes=$(progress "$file")
   start_secs=$SECONDS
+  case $- in *m*) had_m=1 ;; *) set -m ;; esac
+  PARALLEL_PIDS=()
+  trap '_parallel_cleanup' INT TERM
   for i in $(seq 0 $((PARTS - 1))); do
     fetch_chunk "$file" "$total" "$i" "$PARTS" &
     pids+=("$!")
+    PARALLEL_PIDS=("${pids[@]}")
   done
   if [ "$QUIET" = 0 ]; then
     progress_line "$label" "$file" "$total" "$start_bytes" "$start_secs"
   fi
+  last_report=$SECONDS
   while :; do
     running=0
     for pid in "${pids[@]}"; do
       if kill -0 "$pid" 2>/dev/null; then running=$((running + 1)); fi
     done
     [ "$running" -eq 0 ] && break
-    if [ "$PROGRESS_INTERVAL" -gt 0 ]; then
-      sleep "$PROGRESS_INTERVAL"
-      if [ "$QUIET" = 0 ]; then
-        progress_line "$label" "$file" "$total" "$start_bytes" "$start_secs"
-      fi
-    else
-      sleep 1
+    sleep 0.2
+    if [ "$QUIET" = 0 ] && [ "$PROGRESS_INTERVAL" -gt 0 ] && [ $((SECONDS - last_report)) -ge "$PROGRESS_INTERVAL" ]; then
+      progress_line "$label" "$file" "$total" "$start_bytes" "$start_secs"
+      last_report=$SECONDS
     fi
   done
   for pid in "${pids[@]}"; do
-    wait "$pid" || rc=1
+    wait "$pid"
+    code=$?
+    case $code in
+      0) ;;
+      2) ignored=1 ;;
+      *) transient=1 ;;
+    esac
   done
-  if [ "$rc" = 0 ]; then
-    for i in $(seq 0 $((PARTS - 1))); do
-      chunks+=("$file.part.$i")
-    done
-    if cat "${chunks[@]}" > "$file.part" && [ "$(size "$file.part")" = "$total" ]; then
-      if [ "$QUIET" = 0 ]; then
-        progress_line "$label" "$file" "$total" "$start_bytes" "$start_secs"
-      fi
-      rm -f "${chunks[@]}"
-      return 0
-    fi
+  trap - INT TERM
+  [ "$had_m" = 0 ] && set +m
+  if [ "$ignored" = 1 ]; then
+    for i in $(seq 0 $((PARTS - 1))); do rm -f "$file.part.$i"; done
+    rm -f "$file.part"
+    return 1
+  fi
+  if [ "$transient" = 1 ]; then
+    return 2
   fi
   for i in $(seq 0 $((PARTS - 1))); do
-    rm -f "$file.part.$i"
+    chunks+=("$file.part.$i")
   done
+  if cat "${chunks[@]}" > "$file.part" && [ "$(size "$file.part")" = "$total" ]; then
+    if [ "$QUIET" = 0 ]; then
+      progress_line "$label" "$file" "$total" "$start_bytes" "$start_secs"
+    fi
+    rm -f "${chunks[@]}"
+    return 0
+  fi
+  for i in $(seq 0 $((PARTS - 1))); do rm -f "$file.part.$i"; done
   rm -f "$file.part"
   return 1
 }
@@ -275,7 +334,7 @@ single_get() { # LABEL FILE SIZE
 }
 
 get() { # LABEL FILE SIZE
-  local n
+  local n prc
   if [ -e "$2" ]; then
     n=$(size "$2")
     [ "$n" = "$3" ] || die "$2 is $n bytes and should be $3: move it away and run this again"
@@ -289,7 +348,13 @@ get() { # LABEL FILE SIZE
     # a single-stream .part is used from here on, so old parallel chunks are stale
     rm -f "$2.part".[0-9]*
     single_get "$1" "$2" "$3"
-  elif ! parallel_get "$2" "$3" "$1"; then
+  elif parallel_get "$2" "$3" "$1"; then
+    :
+  else
+    prc=$?
+    if [ "$prc" = 2 ]; then
+      die "range download stopped; run again to resume"
+    fi
     say "        range download failed, falling back to one connection"
     rm -f "$2.part".[0-9]*
     single_get "$1" "$2" "$3"

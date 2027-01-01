@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -72,6 +73,11 @@ if [ -n "$out" ]; then
   exit 0
 fi
 if [ -n "$range" ]; then
+  if [ "${CURL_WAIT:-0}" = 1 ]; then
+    echo "$$" >> "$CURL_PIDS"
+    touch "$CURL_READY"
+    exec python3 -c 'import time; time.sleep(60)'
+  fi
   if [ "${RANGE_FAIL:-0}" = 1 ]; then exit 1; fi
   if [ "${RANGE_IGNORED:-0}" = 1 ] || [ "${RANGE_IGNORED_AFTER_PROBE:-0}" = 1 ]; then
     if [ "${RANGE_BIG:-0}" = 1 ]; then
@@ -196,7 +202,8 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertEqual(r.returncode, 0, r.stderr)
         table = self.root / TABLE_REL
         self.assertFalse(table.is_symlink())
-        self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 8)
+        self.assertEqual(table.read_bytes(), b"y" * 16)
+        self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 4)
         tokens = [tok for line in (self.root / "ln.log").read_text().splitlines() for tok in line.split()]
         self.assertNotIn("-s", tokens)
 
@@ -314,7 +321,7 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertIn("100.0%", lines[-1])
 
     def test_quiet_hides_progress_and_single_stream_curl_bar(self):
-        r = self.run_small("--no-check", "--quiet", env={"RANGE_FAIL": "1"})
+        r = self.run_small("--no-check", "--quiet", env={"RANGE_IGNORED": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("falling back", r.stdout)
         self.assertNotIn("chunks ", r.stdout)
@@ -337,15 +344,93 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertIn("--progress-interval", r.stderr)
         self.assertFalse((self.root / "curl.log").exists())
 
-    def test_range_failure_falls_back_to_single_stream(self):
+    def test_hardlink_race_does_not_delete_concurrent_destination(self):
+        other = self.root / OTHER_REL
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"y" * 16)
+        table = (self.root / TABLE_REL).as_posix()
+        self.stub("ln", f"""#!/bin/sh
+printf 'RRRRRRRRRRRRRRRR' > "{table}"
+exit 1
+""")
+        r = self.run_small("--no-check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.root / TABLE_REL).read_bytes(), b"R" * 16)
+
+    def test_parallel_transient_failure_keeps_chunks_and_asks_to_resume(self):
         r = self.run_small("--no-check", env={"RANGE_FAIL": "1"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("download.sh: range download stopped; run again to resume", r.stderr)
+        self.assertTrue(list((self.root / "qwen4").rglob("*.part.*")))
+
+    def test_parallel_ignored_range_falls_back_to_single_stream(self):
+        r = self.run_small("--no-check", env={"RANGE_IGNORED_AFTER_PROBE": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("falling back", r.stdout)
         self.assertEqual((self.root / MODEL_REL).read_bytes(), PATTERN)
         self.assertEqual((self.root / TABLE_REL).read_bytes(), PATTERN)
-        self.assertFalse(list(self.root.rglob("*.part*")))
-        log = (self.root / "curl.log").read_text().splitlines()
-        self.assertEqual(sum(1 for line in log if " -o " in f" {line} "), 2)
+        self.assertFalse(list((self.root / "qwen4").rglob("*.part.*")))
+
+    def test_uncensored_download_path_and_verified_marker(self):
+        self.set_valid_sha()
+        r = self.run_small("--uncensored")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.root / OTHER_REL).read_bytes(), PATTERN)
+        markers = list((self.root / "qwen4-uncensored").glob("*.gguf.verified"))
+        self.assertEqual(len(markers), 2)
+
+    def test_paths_with_spaces(self):
+        out = self.root / "dir with spaces"
+        self.set_valid_sha()
+        r = self.run_small("--dir", out.as_posix())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((out / MODEL_REL).read_bytes(), PATTERN)
+        self.assertEqual((out / TABLE_REL).read_bytes(), PATTERN)
+        marker = out / (str(MODEL_REL) + ".verified")
+        fields = marker.read_text(encoding="utf-8").rstrip("\n").split("\t")
+        self.assertEqual(fields[3], (out / MODEL_REL).as_posix())
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal cleanup")
+    def test_sigterm_stops_workers_and_keeps_chunks(self):
+        ready, pid_log = self.root / "worker.ready", self.root / "curl.pids"
+        env = dict(os.environ)
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
+            "CURL_LOG": str(self.root / "curl.log"),
+            "LN_LOG": str(self.root / "ln.log"),
+            "CURL_WAIT": "1",
+            "CURL_READY": str(ready),
+            "CURL_PIDS": str(pid_log),
+        })
+        proc = subprocess.Popen([BASH, str(self.script), "--no-check"], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=env)
+        pids = []
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not (ready.exists() and pid_log.exists()
+                                                   and len(pid_log.read_text().split()) >= 4):
+                if proc.poll() is not None:
+                    self.fail("download.sh exited early: " + proc.stderr.read())
+                time.sleep(0.05)
+            self.assertTrue(pid_log.exists() and len(pid_log.read_text().split()) >= 4,
+                            "four range workers did not start")
+            pids = [int(value) for value in pid_log.read_text().split()]
+            proc.terminate()
+            out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 130, out + err)
+            self.assertTrue(list((self.root / "qwen4").rglob("*.part.*")))
+            for pid in pids:
+                with self.assertRaises(OSError):
+                    os.kill(pid, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for pid in pids:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
 
     def test_ignored_ranges_fall_back_to_single_stream(self):
         r = self.run_small("--no-check", env={"RANGE_IGNORED": "1"})
