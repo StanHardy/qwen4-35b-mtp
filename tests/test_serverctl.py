@@ -1,3 +1,6 @@
+import contextlib
+import http.client
+import io
 import json
 import os
 import shutil
@@ -7,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import serverctl
 
@@ -312,6 +316,116 @@ class ServerctlTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, args)
             self.assertIn(text, r.stderr, args)
             self.assertNotIn("Traceback", r.stderr, args)
+
+    def test_wait_ready_rejects_health_then_exit(self):
+        log = self.root / "serve.log"
+        log.write_text("serving qwen4-35b-a3b at http://127.0.0.1:1234/v1 (OpenAI compatible)\n",
+                       encoding="utf-8")
+        proc = mock.Mock()
+        proc.poll.side_effect = [None, 1]
+        with mock.patch.object(serverctl, "http_ok", return_value=True), \
+             mock.patch.object(serverctl.time, "sleep"):
+            with self.assertRaises(serverctl.CtlError) as cm:
+                serverctl.wait_ready(log, proc, 5)
+        self.assertIn("exited with code 1", str(cm.exception))
+
+    def test_start_lock_rejects_concurrent_and_recovers_stale(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        lock = self.state_dir / "start.lock"
+        lock.write_text(str(os.getpid()), encoding="utf-8")
+        r = self.run_ctl("start", "--wait-timeout", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("another serverctl.py start is in progress", r.stderr)
+        self.assertTrue(lock.exists())
+        self.assertFalse((self.state_dir / "server.log").exists())
+        self.assertFalse((self.state_dir / "server.json").exists())
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait(timeout=10)
+        lock.write_text(str(dead.pid), encoding="utf-8")
+        r, port = self.start(wait="10")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(lock.exists())
+        self.run_ctl("stop")
+
+    def test_state_alive_requires_identity_match_when_recorded(self):
+        state = {"pid": os.getpid(), "identity": "win:1"}
+        with mock.patch.object(serverctl.proctree, "process_start_stamp", return_value=None):
+            self.assertFalse(serverctl.state_alive(state))
+        with mock.patch.object(serverctl.proctree, "process_start_stamp", return_value="win:1"):
+            self.assertTrue(serverctl.state_alive(state))
+        with mock.patch.object(serverctl.proctree, "process_start_stamp", return_value="win:2"):
+            self.assertFalse(serverctl.state_alive(state))
+
+    def test_cleanup_failure_keeps_state_and_http_exception_is_unhealthy(self):
+        state_file = self.state_dir / "server.json"
+        proc = mock.Mock(pid=4242)
+        err = io.StringIO()
+        with mock.patch.object(serverctl, "SERVE", self.serve), \
+             mock.patch.dict(os.environ, {"QWEN4_SERVERCTL_DIR": str(self.state_dir)}), \
+             mock.patch.object(serverctl.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(serverctl.proctree, "process_start_stamp", return_value="id1"), \
+             mock.patch.object(serverctl, "wait_ready",
+                               side_effect=serverctl.CtlError("serve.sh wasn't ready after 1 seconds")), \
+             mock.patch.object(serverctl, "stop_proc", return_value=False), \
+             contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                serverctl.cmd_start(["--wait-timeout", "1"])
+        self.assertEqual(cm.exception.code, 1)
+        self.assertTrue(state_file.exists())
+        self.assertIn("process 4242 did not stop", err.getvalue())
+        self.assertIn("wasn't ready after 1 seconds", err.getvalue())
+        with mock.patch.object(serverctl.urllib.request, "urlopen",
+                               side_effect=http.client.HTTPException("bad status")):
+            self.assertFalse(serverctl.http_ok("http://127.0.0.1:1/health", timeout=0.1))
+
+    def test_wait_timeout_after_serve_args_is_extracted(self):
+        self.assertEqual(
+            serverctl.parse_start(["--port", "8080", "--wait-timeout", "10", "--uncensored"]),
+            (10, ["--port", "8080", "--uncensored"]))
+        self.assertEqual(serverctl.parse_start(["--wait-timeout", "10", "--", "--wait-timeout", "5"]),
+                         (10, ["--", "--wait-timeout", "5"]))
+        with self.assertRaises(SystemExit) as cm:
+            serverctl.parse_start(["--wait-timeout", "5", "--port", "8080", "--wait-timeout", "6"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_wait_ready_and_cmd_logs_avoid_full_reads(self):
+        log = self.root / "ready.log"
+        log.write_text("serving qwen4-35b-a3b at http://127.0.0.1:1/v1\n", encoding="utf-8")
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read whole log")), \
+             mock.patch.object(serverctl, "http_ok", return_value=True):
+            found = serverctl.wait_ready(log, proc, 1)
+        self.assertEqual(found[0], "http://127.0.0.1:1/v1")
+        logs_dir = self.root / "logs_only_state"
+        logs_dir.mkdir()
+        big = logs_dir / "server.log"
+        big.write_text("".join(f"line {i}\n" for i in range(1, 60001)), encoding="utf-8")
+        real_read_text = Path.read_text
+        def read_text_except_log(path, *args, **kwargs):
+            if path.name == "server.log":
+                raise AssertionError("read whole log")
+            return real_read_text(path, *args, **kwargs)
+        out = io.StringIO()
+        with mock.patch.object(Path, "read_text", read_text_except_log), \
+             mock.patch.dict(os.environ, {"QWEN4_SERVERCTL_DIR": str(logs_dir)}), \
+             contextlib.redirect_stdout(out):
+            code = serverctl.cmd_logs(["--lines", "2"])
+        self.assertEqual(code, 0)
+        self.assertIn("line 59999\nline 60000", out.getvalue())
+
+    def test_incremental_log_helpers(self):
+        log = self.root / "big.log"
+        log.write_text("".join(f"line {i}\n" for i in range(1, 60001)), encoding="utf-8")
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read whole log")):
+            self.assertEqual(serverctl.tail_file(log, 2), "line 59999\nline 60000")
+        size = log.stat().st_size
+        self.assertEqual(serverctl.read_new_log(log, size), ("", size))
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write("line 60001\n")
+        text, offset = serverctl.read_new_log(log, size)
+        self.assertEqual(text, "line 60001\n")
+        self.assertGreater(offset, size)
 
     def test_logs_missing_and_missing_serve_are_clean(self):
         r = self.run_ctl("logs")
