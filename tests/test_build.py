@@ -5,8 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests import helpers
+
 BUILD = Path("rtx-3060/build.sh").resolve()
-BASH = shutil.which("bash")
+BASH = helpers.BASH
 SHA = "8326b562193de2755c46e908ac4809fec089aa58"
 
 
@@ -15,12 +17,18 @@ class BuildTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.tree = helpers.copy_rtx_tree(self.root / "repo")
+        self.build = self.tree / "rtx-3060" / "build.sh"
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.git_log = self.root / "git.log"
         self.status_count = self.root / "status.count"
         self.cmake_log = self.root / "cmake.log"
         self.stub("cmake", """#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  echo 'cmake version 3.28.1'
+  exit 0
+fi
 [ -n "${CMAKE_LOG:-}" ] && echo "$*" >> "$CMAKE_LOG"
 if [ "${1:-}" = "-S" ]; then
   prev=''
@@ -38,8 +46,8 @@ fi
 exit 0
 """)
         self.stub("nvcc", '#!/bin/sh\necho "Cuda compilation tools, release 12.4, V12.4.131"\n')
-        # Force the Windows/MSVC branch (USE_PATCH=1) on every test OS.
-        self.stub("uname", '#!/bin/sh\necho "MINGW64_NT-10.0"\n')
+        # Force the Windows/MSVC branch (USE_PATCH=1) unless UNAME_OUT says otherwise.
+        self.stub("uname", '#!/bin/sh\necho "${UNAME_OUT:-MINGW64_NT-10.0}"\n')
         self.stub("git", """#!/bin/sh
 [ -n "${GIT_LOG:-}" ] && echo "$*" >> "$GIT_LOG"
 case " $* " in
@@ -64,8 +72,14 @@ case " $* " in
       printf '%s\\n' "$GIT_HEAD"
     fi ;;
   *" log "*) printf '%s\\n' "${GIT_LOG_LINE:-8326b56 2026-12-22 tested commit}" ;;
-  *" apply "*) exit 0 ;;
-  *" fetch "*|*" checkout "*|*" clone "*) exit 0 ;;
+  *" apply "*) exit "${GIT_APPLY_RC:-0}" ;;
+  *" clone "*)
+    clone=''
+    for a in "$@"; do clone=$a; done
+    mkdir -p "$clone/.git"
+    if [ "${GIT_CLONE_RC:-0}" = 1 ]; then exit 1; fi
+    exit 0 ;;
+  *" fetch "*|*" checkout "*) exit 0 ;;
 esac
 exit 0
 """)
@@ -96,7 +110,7 @@ exit 0
         })
         e.update(env or {})
         e["PATH"] = str(self.bin) + os.pathsep + os.environ["PATH"]
-        return subprocess.run([BASH, str(BUILD), *args], capture_output=True,
+        return subprocess.run([BASH, str(self.build), *args], capture_output=True,
                               text=True, timeout=30, env=e)
 
     def configure_line(self):
@@ -179,6 +193,57 @@ exit 0
         self.assertIn(" fetch ", log)
         self.assertIn(" checkout -q --detach", log)
 
+    def test_cmake_versions_and_native_floor(self):
+        self.stub("cmake", "#!/bin/sh\necho 'cmake version 3.17.5'\n")
+        r = self.run_build()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("need 3.18", r.stderr)
+        self.stub("cmake", "#!/bin/sh\necho 'cmake version 3.23.0'\n")
+        self.stub("nvidia-smi", "#!/bin/sh\nexit 0\n")
+        r = self.run_build("--arch", "native")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("need 3.24", r.stderr)
+
+    def test_patch_failure_on_tested_commit_fails(self):
+        self.make_clone()
+        env = {"GIT_APPLY_RC": "1", "GIT_FIRST_STATUS": "", "GIT_SECOND_STATUS": ""}
+        r = self.run_build("--dir", str(self.root / "clone"), env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("doesn't apply to the tested commit", r.stderr)
+
+    def test_linux_build_does_not_apply_msvc_patch(self):
+        self.make_clone()
+        env = {"UNAME_OUT": "Linux", "GIT_FIRST_STATUS": "", "GIT_SECOND_STATUS": ""}
+        r = self.run_build("--dir", str(self.root / "clone"), env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(" apply ", self.git_log.read_text())
+
+    def test_build_rejects_bad_values_and_prints_log_before_build(self):
+        self.assertEqual(self.run_build("--jobs", "08").returncode, 1)
+        self.assertEqual(self.run_build("--arch", "native;bad").returncode, 1)
+        self.assertEqual(self.run_build("--dir", "--jobs").returncode, 1)
+        r = self.run_build("--dir", str(self.make_clone()),
+                           env={"GIT_FIRST_STATUS": "", "GIT_SECOND_STATUS": ""})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("log", r.stdout.lower())
+
+    def test_fresh_clone_failure_removes_partial_dir(self):
+        clone = self.root / "fresh"
+        r = self.run_build("--jobs", "1", "--dir", str(clone),
+                           env={"GIT_CLONE_RC": "1", "GIT_FIRST_STATUS": "", "GIT_SECOND_STATUS": ""})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("git clone failed", r.stderr)
+        self.assertFalse(clone.exists())
+
+    def test_fresh_clone_does_not_redundant_fetch(self):
+        clone = self.root / "fresh"
+        r = self.run_build("--jobs", "1", "--dir", str(clone),
+                           env={"GIT_FIRST_STATUS": "", "GIT_SECOND_STATUS": ""})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.git_log.read_text(encoding="utf-8")
+        self.assertIn("clone ", log)
+        self.assertNotIn(" fetch ", log)
+
     def test_ccache_launchers_when_ccache_exists(self):
         self.stub("ccache", "#!/bin/sh\nexit 0\n")
         clone = self.make_clone()
@@ -201,12 +266,12 @@ exit 0
         self.assertNotIn("ccache", self.configure_line())
 
     def test_help_clean(self):
-        r = subprocess.run([BASH, str(BUILD), "--help"], capture_output=True, text=True)
+        r = subprocess.run([BASH, str(self.build), "--help"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
         self.assertNotIn("set -u", r.stdout)
         self.assertIn("--jobs N", r.stdout)
 
     def test_next_hint_uses_download_script(self):
-        text = BUILD.read_text(encoding="utf-8")
+        text = self.build.read_text(encoding="utf-8")
         self.assertIn("./rtx-3060/download.sh", text)
         self.assertNotIn("hf download", text)

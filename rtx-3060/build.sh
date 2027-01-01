@@ -16,6 +16,10 @@ say() { printf '%s\n' "$*"; }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
+LIB=$HERE/lib.sh
+[ -r "$LIB" ] || die "can't read $LIB"
+# shellcheck source=rtx-3060/lib.sh
+. "$LIB" || die "can't read $LIB"
 PATCH=$HERE/msvc-fixes.patch
 REPO=https://github.com/sudoingX/llama.cpp
 BRANCH=qwen4-rtx3060
@@ -27,17 +31,27 @@ JOBS=$(nproc 2>/dev/null || echo 4)
 
 while [ $# -gt 0 ]; do
   case $1 in
-    --dir) DIR=${2:?--dir needs a path}; shift ;;
-    --arch) ARCH=${2:?--arch needs 86, native or a list}; shift ;;
-    --jobs) JOBS=${2:?--jobs needs a number}; shift ;;
-    --repo) REPO=${2:?--repo needs a URL or path}; shift ;;
-    --ref) REF=${2:?--ref needs a branch or commit}; shift ;;
+    --dir|--arch|--jobs|--repo|--ref)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
+      case $2 in -*) die "$1 needs a value, not $2" ;; esac
+      case $1 in
+        --dir) DIR=$2 ;;
+        --arch) ARCH=$2 ;;
+        --jobs) JOBS=$2 ;;
+        --repo) REPO=$2 ;;
+        --ref) REF=$2 ;;
+      esac
+      shift ;;
     -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1 (see ./rtx-3060/build.sh --help)" ;;
   esac
   shift
 done
-case $JOBS in ''|*[!0-9]*) die "--jobs takes a whole number of at least 1" ;; *[1-9]*) ;; *) die "--jobs takes a whole number of at least 1" ;; esac
+case $JOBS in ''|0*|*[!0-9]*) die "--jobs takes a whole number of at least 1" ;; esac
+case $ARCH in
+  86|native) ;;
+  *) [[ $ARCH =~ ^[0-9]+(\;[0-9]+)*$ ]] || die "--arch takes 86, native or a list like 86;89, not '$ARCH'" ;;
+esac
 
 # Windows/MSVC: the pinned commit has two CUDA template expressions that MSVC rejects, msvc-fixes.patch has the fixes
 USE_PATCH=0
@@ -45,6 +59,12 @@ case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) [ -f "$PATCH" ] && USE_PAT
 
 command -v git >/dev/null || die "needs git"
 command -v cmake >/dev/null || die "needs cmake 3.18 or newer (pip install cmake works)"
+CMAKE_VER=$(cmake --version 2>/dev/null | head -n 1 | sed -nE 's/.*version ([0-9]+(\.[0-9]+)+).*/\1/p')
+[ -n "$CMAKE_VER" ] || die "cmake: can't read its version: need 3.18 or newer (pip install cmake works)"
+version_ge "$CMAKE_VER" 3.18 || die "cmake $CMAKE_VER is too old: need 3.18 or newer (pip install cmake works)"
+if [ "$ARCH" = native ]; then
+  version_ge "$CMAKE_VER" 3.24 || die "cmake $CMAKE_VER is too old for --arch native: need 3.24 or newer"
+fi
 if ! command -v nvcc >/dev/null; then
   for d in /usr/local/cuda/bin /usr/local/cuda-*/bin /opt/cuda/bin; do
     [ -x "$d/nvcc" ] && { PATH=$d:$PATH; break; }
@@ -91,8 +111,10 @@ if [ -d "$DIR/.git" ]; then
 else
   [ -e "$DIR" ] && die "$DIR exists and isn't a git clone, pick another --dir"
   say "clone   $REPO ($FETCH) into $DIR"
-  git clone -q --filter=blob:none --branch "$FETCH" "$REPO" "$DIR" || die "git clone failed"
-  git -C "$DIR" fetch -q "$REPO" "$FETCH" || die "git fetch failed"
+  if ! git clone -q --filter=blob:none --branch "$FETCH" "$REPO" "$DIR"; then
+    rm -rf "$DIR" 2>/dev/null || true
+    die "git clone failed"
+  fi
 fi
 if [ "$SKIP_UPDATE" = 0 ]; then
   if [ "$IS_SHA" = 1 ]; then
@@ -108,7 +130,13 @@ if [ "$USE_PATCH" = 1 ]; then
   if git -C "$DIR" apply --check "$PATCH" 2>/dev/null; then
     git -C "$DIR" apply "$PATCH" || die "can't apply $PATCH"
     say "patch   $(basename "$PATCH") (MSVC compile fixes)"
-  elif ! git -C "$DIR" apply -R --check "$PATCH" 2>/dev/null; then
+  elif git -C "$DIR" apply -R --check "$PATCH" 2>/dev/null; then
+    :
+  else
+    HEAD_NOW=$(git -C "$DIR" rev-parse HEAD 2>/dev/null || true)
+    if [ "$HEAD_NOW" = "$TESTED" ]; then
+      die "$PATCH doesn't apply to the tested commit $TESTED in $DIR; fix the patch or pass --ref"
+    fi
     say "        $(basename "$PATCH") doesn't apply to this source, building it unpatched"
   fi
 fi
@@ -120,6 +148,7 @@ if command -v ccache >/dev/null; then
 fi
 say "build   CUDA arch $ARCH, nvcc $NVCC, $JOBS jobs (10 to 40 minutes on a desktop CPU)"
 LOG=$DIR/build-3060.log
+say "log     $LOG"
 { cmake -S "$DIR" -B "$DIR/build" -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$ARCH" -DCMAKE_BUILD_TYPE=Release \
     -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=OFF -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON \
     ${CCACHE[@]+"${CCACHE[@]}"} \
