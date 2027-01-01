@@ -327,9 +327,7 @@ def stop_proc(proc, timeout):
 
 def stop_pid(pid, timeout):
     """Stop a detached process tree found by pid."""
-    return proctree.stop_pid(
-        pid, timeout,
-        (lambda: os.kill(pid, signal.CTRL_BREAK_EVENT)) if os.name == "nt" else None)
+    return proctree.stop_pid(pid, timeout, lambda: os.kill(pid, signal.CTRL_BREAK_EVENT))
 
 
 def start_lock_file():
@@ -404,13 +402,9 @@ def cmd_start(args):
             discard_state()
         log_path = default_log_file()
         cmd = [BASH, str(SERVE), *serve_args]
-        kwargs = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL}
-        launch = cmd
-        if os.name == "nt":
-            kwargs["creationflags"] = _windows_flags()
-            launch = [sys.executable, str(Path(__file__).resolve()), "__keep", "--", *cmd]
-        else:
-            kwargs["start_new_session"] = True
+        kwargs = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL,
+                  "creationflags": _windows_flags()}
+        launch = [sys.executable, str(Path(__file__).resolve()), "__keep", "--", *cmd]
         try:
             with open(log_path, "wb") as fh:
                 proc = subprocess.Popen(launch, stdout=fh, stderr=subprocess.STDOUT, **kwargs)

@@ -10,7 +10,7 @@ measurements.
 
 The prompt is llama.cpp's source tree, tokenized by the server: --corpus PATH,
 or else the tree that LLAMA_SERVER or the llama-server on your PATH was built
-in (including llama.cpp-3060 and Windows build/bin/Release), or ./llama.cpp-3060,
+in (including llama.cpp-3060 and build/bin/Release), or ./llama.cpp-3060,
 ./llama.cpp, ../llama.cpp-3060, ../llama.cpp, ~/llama.cpp. Check out the
 llama.cpp tag a measurement was run on to send the same tokens. Each depth is
 one request with the prompt cache off, since each depth is a prefix of the next
@@ -105,7 +105,7 @@ def find_corpus(given):
         if not srv:
             continue
         c = os.path.dirname(os.path.realpath(srv))
-        for _ in range(5):  # <tree>/build/bin/[Release/]llama-server[.exe]
+        for _ in range(5):  # <tree>/build/bin/Release/llama-server.exe
             cands.append(c)
             parent = os.path.dirname(c)
             if parent == c:

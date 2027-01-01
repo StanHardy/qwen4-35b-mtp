@@ -8,10 +8,13 @@ ROOT = helpers.ROOT
 
 
 class RepoChecksTest(unittest.TestCase):
-    def test_ci_runs_linux_and_windows_with_local_check_command(self):
+    def test_ci_runs_windows_with_local_check_command(self):
         text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for needle in ("ubuntu-latest", "windows-latest", "python check.py"):
-            self.assertIn(needle, text)
+        self.assertIn("windows-latest", text)
+        self.assertIn("python check.py", text)
+        lowered = text.lower()
+        for unwanted in ("ubuntu", "linux", "matrix"):
+            self.assertNotIn(unwanted, lowered)
         for command in ("python -m py_compile", "python presets.py --validate",
                         "python table.py --check", "python -m unittest discover"):
             self.assertNotIn(command, text)

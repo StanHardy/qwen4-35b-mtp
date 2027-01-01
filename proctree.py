@@ -1,4 +1,4 @@
-"""Small cross-platform process-tree stop helper for paired.py and smoke.py."""
+"""Windows process-tree stop helper for paired.py, smoke.py and serverctl.py."""
 import os
 import signal
 import subprocess
@@ -9,76 +9,52 @@ def pid_alive(pid):
     """True when a process with this pid is still running."""
     if not isinstance(pid, int) or pid <= 0:
         return False
-    if os.name == "nt":
-        try:
-            import ctypes
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-            kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-            kernel32.WaitForSingleObject.restype = ctypes.c_ulong
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel32.CloseHandle.restype = ctypes.c_int
-            handle = kernel32.OpenProcess(0x00100000 | 0x1000, 0, pid)
-            if not handle:
-                return False
-            try:
-                return kernel32.WaitForSingleObject(handle, 0) == 0x102
-            finally:
-                kernel32.CloseHandle(handle)
-        except (OSError, AttributeError):
-            return False
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(0x00100000 | 0x1000, 0, pid)
+        if not handle:
+            return False
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == 0x102
+        finally:
+            kernel32.CloseHandle(handle)
+    except (OSError, AttributeError):
         return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
 
 
 def process_start_stamp(pid):
     """A value that identifies one process start, so a reused pid is not mistaken for ours."""
     if not isinstance(pid, int) or pid <= 0:
         return None
-    if os.name == "nt":
-        try:
-            import ctypes
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-            kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                                                 ctypes.c_void_p, ctypes.c_void_p]
-            kernel32.GetProcessTimes.restype = ctypes.c_int
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel32.CloseHandle.restype = ctypes.c_int
-            handle = kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-            if not handle:
-                return None
-            try:
-                created, exited, kernel, user = (ctypes.c_ulonglong() for _ in range(4))
-                if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
-                                                ctypes.byref(kernel), ctypes.byref(user)):
-                    return None
-                return f"win:{created.value}"
-            finally:
-                kernel32.CloseHandle(handle)
-        except (OSError, AttributeError):
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                             ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.GetProcessTimes.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
             return None
-    try:
-        stat = open(f"/proc/{pid}/stat", encoding="ascii", errors="replace").read()
-        rest = stat.rsplit(")", 1)[1].split()
-        return f"proc:{rest[19]}"  # field 22: starttime in clock ticks
-    except (OSError, IndexError):
-        pass
-    try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=5)
-        value = out.stdout.strip()
-        return f"ps:{value}" if out.returncode == 0 and value else None
-    except (OSError, subprocess.SubprocessError):
+        try:
+            created, exited, kernel, user = (ctypes.c_ulonglong() for _ in range(4))
+            if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                            ctypes.byref(kernel), ctypes.byref(user)):
+                return None
+            return f"win:{created.value}"
+        finally:
+            kernel32.CloseHandle(handle)
+    except (OSError, AttributeError):
         return None
 
 
@@ -86,43 +62,7 @@ def stop_pid(pid, timeout=8, send_signal=None):
     """Stop a whole process tree found by pid."""
     if not pid_alive(pid):
         return True
-    if os.name == "nt":
-        return _windows_stop_tree(pid, timeout, send_signal)
-    pgid = None
-    try:
-        pgid = os.getpgid(pid)
-    except OSError:
-        pass
-    if pgid == pid:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-    else:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
-        time.sleep(0.05)
-    if pgid == pid:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
-    deadline = time.monotonic() + max(float(timeout), 5.0)
-    while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
-        time.sleep(0.05)
-    return not pid_alive(pid)
+    return _windows_stop_tree(pid, timeout, send_signal)
 
 
 def _windows_tree_pids(pid):
@@ -235,8 +175,6 @@ def _windows_stop_tree(pid, timeout, send_signal=None):
 
 def _windows_create_job():
     """Create an unassigned job object that kills its processes when closed."""
-    if os.name != "nt":
-        return None
     try:
         import ctypes
 
@@ -295,7 +233,7 @@ def _windows_create_job():
 
 
 def _windows_assign_job(job, pid):
-    if not job or os.name != "nt":
+    if not job:
         return False
     try:
         import ctypes
@@ -317,35 +255,9 @@ def _windows_assign_job(job, pid):
         return False
 
 
-def windows_make_kill_job(assign_pid=None):
-    """Create a kill-on-close job and assign it to assign_pid (current process by default)."""
-    if os.name != "nt":
-        return None
-    job = _windows_create_job()
-    if not job:
-        return None
-    assigned = False
-    try:
-        if assign_pid is None:
-            import ctypes
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-            kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            kernel32.AssignProcessToJobObject.restype = ctypes.c_int
-            assigned = bool(kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()))
-        else:
-            assigned = _windows_assign_job(job, assign_pid)
-    except (OSError, AttributeError, ValueError, TypeError):
-        assigned = False
-    if not assigned:
-        close_kill_job(job)
-        return None
-    return job
-
-
 def close_kill_job(handle):
-    """Close a Windows job handle; a no-op for None or non-Windows systems."""
-    if not handle or os.name != "nt":
+    """Close a Windows job handle; a no-op for None."""
+    if not handle:
         return
     try:
         import ctypes
@@ -358,7 +270,7 @@ def close_kill_job(handle):
 
 
 def _windows_terminate_job(handle):
-    if not handle or os.name != "nt":
+    if not handle:
         return
     try:
         import ctypes
@@ -371,86 +283,31 @@ def _windows_terminate_job(handle):
 
 
 def start_popen(cmd, **kwargs):
-    """Start a process in its own group (POSIX) or a kill-on-close job (Windows)."""
-    if os.name == "nt":
-        flags = kwargs.pop("creationflags", 0)
-        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        job = _windows_create_job()
-        try:
-            proc = subprocess.Popen(cmd, creationflags=flags, **kwargs)
-        except BaseException:
-            close_kill_job(job)
-            raise
-        if job is not None and not _windows_assign_job(job, proc.pid):
-            close_kill_job(job)
-            job = None
-        proc._proctree_job = job
-        proc._proctree_pgid = None
-        return proc
-    kwargs["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **kwargs)
-    proc._proctree_job = None
-    proc._proctree_pgid = proc.pid
+    """Start a process in a Windows kill-on-close job."""
+    flags = kwargs.pop("creationflags", 0)
+    flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    job = _windows_create_job()
+    try:
+        proc = subprocess.Popen(cmd, creationflags=flags, **kwargs)
+    except BaseException:
+        close_kill_job(job)
+        raise
+    if job is not None and not _windows_assign_job(job, proc.pid):
+        close_kill_job(job)
+        job = None
+    proc._proctree_job = job
     return proc
 
 
 def snapshot_descendants(pid):
-    """Return the pids in a process tree/group captured right after spawn."""
+    """Return the pids in a process tree captured right after spawn."""
     if not isinstance(pid, int) or pid <= 0:
         return set()
-    if os.name == "nt":
-        try:
-            return set(_windows_tree_pids(pid))
-        except (OSError, AttributeError, ValueError):
-            return {pid}
     try:
-        pgid = os.getpgid(pid)
-    except OSError:
-        return set()
-    if pgid <= 0:
-        return set()
-    members = set()
-    try:
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                with open(f"/proc/{entry}/stat", encoding="ascii", errors="replace") as fh:
-                    stat = fh.read()
-                rest = stat.rsplit(")", 1)[1].split()
-                if int(rest[2]) == pgid:
-                    members.add(int(entry))
-            except (OSError, IndexError, ValueError):
-                continue
-    except OSError:
-        try:
-            out = subprocess.run(["ps", "-eo", "pid=,pgid="], capture_output=True,
-                                 text=True, timeout=5)
-            if out.returncode == 0:
-                for line in out.stdout.splitlines():
-                    parts = line.split()
-                    if len(parts) == 2 and int(parts[1]) == pgid:
-                        members.add(int(parts[0]))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-    if not members and pgid == pid:
-        members.add(pid)
-    return members
-
-
-def _posix_group_alive(pgid):
-    if pgid is None:
-        return False
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+        return set(_windows_tree_pids(pid))
+    except (OSError, AttributeError, ValueError):
+        return {pid}
 
 
 def _windows_stop_popen(proc, timeout, known):
@@ -514,7 +371,7 @@ def _windows_stop_popen(proc, timeout, known):
 
 
 def stop_popen(proc, timeout=8, known_pids=()):
-    """Stop a Popen process tree and wait until its group/known pids are gone."""
+    """Stop a Popen process tree and wait until its pids are gone."""
     known = set()
     for p in known_pids or ():
         try:
@@ -523,90 +380,4 @@ def stop_popen(proc, timeout=8, known_pids=()):
             continue
         if p > 0 and p != os.getpid():
             known.add(p)
-    if os.name == "nt":
-        return _windows_stop_popen(proc, timeout, known)
-    saved = getattr(proc, "_proctree_pgid", None)
-    if not isinstance(saved, int) or saved <= 0:
-        saved = None
-    current = None
-    try:
-        current = os.getpgid(proc.pid)
-    except OSError:
-        pass
-    if current == proc.pid:
-        pgid = proc.pid
-    elif current is None and saved is not None:
-        pgid = saved
-    elif current is None and saved is None and proc.poll() is not None:
-        pgid = proc.pid
-    else:
-        pgid = None
-
-    def alive():
-        if _posix_group_alive(pgid):
-            return True
-        if pgid is None and pid_alive(proc.pid):
-            return True
-        return any(pid_alive(p) for p in known)
-
-    if not alive():
-        try:
-            proc.poll()
-        except OSError:
-            pass
-        return True
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-    else:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    for p in known:
-        try:
-            os.kill(p, signal.SIGTERM)
-        except OSError:
-            pass
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            proc.poll()
-        except OSError:
-            pass
-        if not alive():
-            break
-        time.sleep(0.05)
-    else:
-        if pgid is not None:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except OSError:
-                pass
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        for p in known:
-            try:
-                os.kill(p, signal.SIGKILL)
-            except OSError:
-                pass
-        deadline = time.monotonic() + max(float(timeout), 5.0)
-        while time.monotonic() < deadline:
-            try:
-                proc.poll()
-            except OSError:
-                pass
-            if not alive():
-                break
-            time.sleep(0.05)
-    if not alive():
-        try:
-            proc.wait(timeout=0)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        return not alive()
-    return False
+    return _windows_stop_popen(proc, timeout, known)

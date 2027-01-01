@@ -144,8 +144,7 @@ def local_server_candidates(here=None):
     raw = [os.environ.get("LLAMA_SERVER"), shutil.which("llama-server")]
     for tree in ("llama.cpp-3060", "llama.cpp"):
         base = os.path.join(here, tree, "build", "bin")
-        raw += [os.path.join(base, "llama-server"),
-                os.path.join(base, "Release", "llama-server.exe"),
+        raw += [os.path.join(base, "Release", "llama-server.exe"),
                 os.path.join(base, "llama-server.exe")]
     out = []
     for path in raw:

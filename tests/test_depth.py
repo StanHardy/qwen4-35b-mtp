@@ -53,15 +53,6 @@ class FindCorpusTest(unittest.TestCase):
         here.mkdir()
         self.assertEqual(self.find_without_env(here, {"LLAMA_SERVER": str(srv)}), str(tree))
 
-    def test_finds_tree_from_linux_server(self):
-        tree = fake_tree(self.root, "tree")
-        srv = tree / "build" / "bin" / "llama-server"
-        srv.parent.mkdir(parents=True)
-        srv.write_text("stub")
-        here = self.root / "empty"
-        here.mkdir()
-        self.assertEqual(self.find_without_env(here, {"LLAMA_SERVER": str(srv)}), str(tree))
-
     def test_invalid_given_exits_clearly(self):
         with self.assertRaises(SystemExit) as cm:
             depth.find_corpus(str(self.root / "nope"))

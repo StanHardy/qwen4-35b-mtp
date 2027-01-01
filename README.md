@@ -30,7 +30,7 @@ The row below is the published stock llama.cpp baseline (68.3 / 108.1 tok/s). Th
 |---|---|---|---|---|---|---|
 | RTX 3060 12GB | 68.3 | 108.1 | 1.58x | 4 | 0.79 | [@sudoingX](https://x.com/sudoingX) |
 
-\* RTX 3060 12GB: UD-IQ4_XS, 32,768 window, f16 cache, the experts in system RAM with llama.cpp's MoE cache on the card (`-cmoe -lm none --moe-cache-mib 6912 --moe-cache-cpu-share 0 -t 8`), llama.cpp master b580dc116e (Dec 22 2026) with `-bs` in both arms, Linux/CUDA, 170 W, VRAM 10,223 MiB off / 10,459 MiB on, `probe.py`'s request, median of 3 runs after a warmup, both arms launched directly with `--parallel 1 --fit off`. The [patched branch](rtx-3060/) runs 77.5 / 170.5 tok/s on the same card.
+\* RTX 3060 12GB: UD-IQ4_XS, 32,768 window, f16 cache, the experts in system RAM with llama.cpp's MoE cache on the card (`-cmoe -lm none --moe-cache-mib 6912 --moe-cache-cpu-share 0 -t 8`), llama.cpp master b580dc116e (Dec 22 2026) with `-bs` in both arms, CUDA, 170 W, VRAM 10,223 MiB off / 10,459 MiB on, `probe.py`'s request, median of 3 runs after a warmup, both arms launched directly with `--parallel 1 --fit off`. The [patched branch](rtx-3060/) runs 77.5 / 170.5 tok/s on the same card.
 <!-- speed-table:end -->
 
 ## Requirements
@@ -43,16 +43,15 @@ The row below is the published stock llama.cpp baseline (68.3 / 108.1 tok/s). Th
 >   long prompts, and `serve.sh` warns below the RAM limit in [`rtx-3060/card.conf`](rtx-3060/card.conf).
 > - **Disk:** the uncensored model is about 32 GB. `doctor.sh` requires at least 40 GB free for one model plus
 >   the `llama.cpp-3060` build, and about 60 GB free with both models.
-> - **Software:** CUDA toolkit 12.4 or newer, CMake 3.18 or newer, a C++17 compiler, git, curl, and Python
->   3.7+ (tested 3.11) for `probe.py`, `depth.py`, `paired.py`, `smoke.py`, `serverctl.py`, `table.py`,
->   `presets.py` and `rtx-3060/strata_vocab.py`. Run `./rtx-3060/doctor.sh` to check them all before a build
->   or download; `./rtx-3060/doctor.sh --json` prints the same checks as one JSON object (`ok`, counts and
->   `checks` with `name`, `status`, `message`), and `./rtx-3060/doctor.sh --preset NAME` adds a `preset` check
->   with that preset's settings, fast-prefill values when present, and the MoE cache and fast-prefill cache
->   `serve.sh` would size for the free VRAM.
-> - **OS:** Linux/CUDA, or Windows with Git Bash and MSVC. On Windows, `build.sh` applies
->   `rtx-3060/msvc-fixes.patch` and builds `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh`
->   finds it.
+> - **Software:** CUDA toolkit 12.4 or newer, CMake 3.18 or newer, Visual Studio Build Tools (MSVC C++17),
+>   git, curl, and Python 3.7+ (tested 3.11) for `probe.py`, `depth.py`, `paired.py`, `smoke.py`,
+>   `serverctl.py`, `table.py`, `presets.py` and `rtx-3060/strata_vocab.py`. Run `./rtx-3060/doctor.sh` to
+>   check them all before a build or download; `./rtx-3060/doctor.sh --json` prints the same checks as one
+>   JSON object (`ok`, counts and `checks` with `name`, `status`, `message`), and `./rtx-3060/doctor.sh
+>   --preset NAME` adds a `preset` check with that preset's settings, fast-prefill values when present, and
+>   the MoE cache and fast-prefill cache `serve.sh` would size for the free VRAM.
+> - **OS:** Windows with Git Bash and MSVC. `build.sh` applies `rtx-3060/msvc-fixes.patch` and builds
+>   `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh` finds it.
 
 ## Run it
 

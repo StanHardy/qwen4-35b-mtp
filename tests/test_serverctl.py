@@ -22,9 +22,9 @@ free_port = helpers.free_port
 
 
 def bash_path(path):
-    raw = str(Path(path).resolve())
-    if os.name == "nt" and len(raw) > 1 and raw[1] == ":":
-        return "/" + raw[0].lower() + raw[2:].replace("\\", "/")
+    raw = Path(path).resolve().as_posix()
+    if len(raw) > 1 and raw[1] == ":":
+        return "/" + raw[0].lower() + raw[2:]
     return raw
 
 
@@ -169,8 +169,7 @@ class ServerctlTest(unittest.TestCase):
         self.assertEqual(st2.returncode, 1)
         self.assertIn("stopped", st2.stdout)
 
-    @unittest.skipUnless(os.name == "nt", "Windows process tree")
-    def test_stop_kills_child_process_on_windows(self):
+    def test_stop_kills_child_process(self):
         child_file = self.root / "child.pid"
         r, port = self.start(env={"FAKE_CHILD_PID_FILE": str(child_file)})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

@@ -130,19 +130,13 @@ free_port = helpers.free_port
 
 
 def pid_alive(pid):
-    if os.name == "nt":
-        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                           capture_output=True, text=True, timeout=15)
-        for line in r.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) == int(pid):
-                return True
-        return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                       capture_output=True, text=True, timeout=15)
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) == int(pid):
+            return True
+    return False
 
 
 class SmokeTest(unittest.TestCase):

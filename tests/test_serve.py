@@ -111,6 +111,7 @@ class ServeTest(unittest.TestCase):
         self.write_stub("nvidia-smi", NVIDIA_SMI_STUB)
         self.write_stub("sleep", SLEEP_STUB)
         self.write_stub("curl", CURL_STUB)
+        self.write_stub("powershell.exe", "#!/bin/sh\necho 64000000\n")
 
     def write_stub(self, name, text):
         return helpers.write_stub(self.bin, name, text)
@@ -409,56 +410,14 @@ class ServeTest(unittest.TestCase):
         self.assertIn("serving ", r.stdout)
         self.assertIn("llama-server exited", r.stdout)
 
-    def test_low_ram_warning_uses_shared_meminfo_and_powershell(self):
-        mem = self.tmp / "meminfo"
-        mem.write_text("MemTotal: 1000 kB\nMemAvailable: 8388608 kB\n", encoding="utf-8")
-        r = self.run_serve("--dry-run", "--json", "--model", self.model.as_posix(),
-                           env={"QWEN4_MEMINFO": str(mem)})
+    def test_low_ram_warning_uses_windows_ram_reader(self):
+        self.write_stub("powershell.exe", "#!/bin/sh\necho 8388608\n")
+        r = self.run_serve("--dry-run", "--json", "--model", self.model.as_posix())
         data = json.loads(r.stdout)
         self.assertTrue(any("8,192 MiB" in w for w in data["warnings"]))
         self.write_stub("powershell.exe", "#!/bin/sh\necho 3145728\n")
-        empty = self.tmp / "meminfo-empty"
-        empty.write_text("MemTotal: 1000 kB\n", encoding="utf-8")
-        r = self.run_serve("--dry-run", "--json", "--model", self.model.as_posix(),
-                           env={"QWEN4_MEMINFO": str(empty)})
+        r = self.run_serve("--dry-run", "--json", "--model", self.model.as_posix())
         self.assertTrue(any("3,072 MiB" in w for w in json.loads(r.stdout)["warnings"]))
-
-    @unittest.skipIf(os.name == "nt", "POSIX signal cleanup")
-    def test_term_ignoring_server_is_killed_after_stop_wait(self):
-        pid_file = self.tmp / "child.pid"
-        env = dict(os.environ)
-        env.update({
-            "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
-            "LLAMA_SERVER": (self.bin / "llama-server").as_posix(),
-            "QWEN4_LOG_DIR": (self.tmp / "logs").as_posix(),
-            "STUB_MODE": "ignore-term",
-            "STUB_CHILD_PID": pid_file.as_posix(),
-            "STUB_PY": sys.executable,
-        })
-        proc = subprocess.Popen(
-            [BASH, SERVE.as_posix(), "--no-bs", "--model", self.model.as_posix(),
-             "--port", str(self.port)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=str(ROOT))
-        deadline = time.time() + 10
-        while time.time() < deadline and not pid_file.exists():
-            if proc.poll() is not None:
-                self.fail("serve.sh exited early: " + proc.stderr.read())
-            time.sleep(0.05)
-        self.assertTrue(pid_file.exists(), "llama-server stub did not start")
-        child = int(pid_file.read_text(encoding="utf-8").strip())
-        try:
-            proc.terminate()
-            out, err = proc.communicate(timeout=15)
-            self.assertEqual(proc.returncode, 130, out + err)
-            with self.assertRaises(OSError):
-                os.kill(child, 0)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            try:
-                os.kill(child, 9)
-            except OSError:
-                pass
 
     def test_model_folder_and_shard_validation(self):
         quant = self.tmp / "quant"
@@ -749,19 +708,14 @@ class ServeTest(unittest.TestCase):
         data = json.loads(r.stdout)
         self.assertEqual(data["gpu"], 'NVIDIA "RTX" \x013060')
 
-    def test_ipv6_port_probe_matches_host(self):
-        if os.name == "nt":
-            self.skipTest("IPv6 /dev/tcp probe is POSIX-only")
-        try:
-            sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-            sock.bind(("::1", 0))
-            sock.listen(1)
-            port = sock.getsockname()[1]
-        except OSError as exc:
-            self.skipTest(f"IPv6 loopback unavailable: {exc}")
+    def test_port_probe_detects_listening_socket(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        port = sock.getsockname()[1]
         with sock:
             self.write_stub("curl", "#!/bin/sh\ncat >/dev/null 2>&1 || true\nexit 0\n")
-            r = self.run_serve("--host", "::1", "--model", self.model.as_posix(),
+            r = self.run_serve("--host", "127.0.0.1", "--model", self.model.as_posix(),
                                "--port", str(port))
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn(f"port {port} is already taken", r.stderr)

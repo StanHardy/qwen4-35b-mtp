@@ -22,21 +22,8 @@ retry_delay() { # FAILED_TRY
   done
   printf '%s' "$delay"
 }
-if stat -Lc %s / >/dev/null 2>&1; then
-  size() { stat -Lc %s "$1" 2>/dev/null || echo 0; }
-  mtime() { stat -Lc %Y "$1" 2>/dev/null || true; }
-elif stat -Lf %z / >/dev/null 2>&1; then
-  size() { stat -Lf %z "$1" 2>/dev/null || echo 0; }
-  mtime() { stat -Lf %m "$1" 2>/dev/null || true; }
-else
-  size() {
-    if [ ! -e "$1" ]; then echo 0; return 0; fi
-    local n
-    n=$(wc -c < "$1" 2>/dev/null | tr -d ' ')
-    case $n in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
-  }
-  mtime() { printf ''; }
-fi
+size() { stat -Lc %s "$1" 2>/dev/null || echo 0; }
+mtime() { stat -Lc %Y "$1" 2>/dev/null || true; }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 DIR=$(cd "$HERE/.." && pwd)

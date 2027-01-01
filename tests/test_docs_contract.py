@@ -95,6 +95,7 @@ class DocsContractTest(unittest.TestCase):
                 bin_dir, "nvidia-smi",
                 "#!/bin/sh\necho \"NVIDIA GeForce RTX 3060, 12288, %d\"\n"
                 % helpers.CARD_LIMITS["REF_FREE_MIB"])
+            helpers.write_stub(bin_dir, "powershell.exe", "#!/bin/sh\necho 64000000\n")
             helpers.write_stub(
                 bin_dir, "llama-server",
                 "#!/bin/sh\ncase \"${1:-}\" in\n"

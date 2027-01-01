@@ -7,7 +7,7 @@
 #   ./rtx-3060/build.sh --jobs N           parallel compile jobs (default: the number of CPUs)
 #
 # Options: --repo URL (default https://github.com/sudoingX/llama.cpp), --ref BRANCH|COMMIT (default the tested commit)
-# Needs git, cmake 3.18+, a C++17 compiler, CUDA 12.4+ (nvcc) and optionally ccache. It prints the path of
+# Needs Git Bash, git, CMake 3.18+, MSVC (Visual Studio Build Tools), CUDA 12.4+ (nvcc) and optionally ccache. It prints the path of
 # llama-server at the end, and rtx-3060/serve.sh finds it there on its own.
 set -u -o pipefail
 
@@ -55,7 +55,7 @@ esac
 
 # Windows/MSVC: the pinned commit has two CUDA template expressions that MSVC rejects, msvc-fixes.patch has the fixes
 USE_PATCH=0
-case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) [ -f "$PATCH" ] && USE_PATCH=1 ;; esac
+[ -f "$PATCH" ] && USE_PATCH=1
 
 command -v git >/dev/null || die "needs git"
 command -v cmake >/dev/null || die "needs cmake 3.18 or newer (pip install cmake works)"
@@ -65,13 +65,9 @@ version_ge "$CMAKE_VER" 3.18 || die "cmake $CMAKE_VER is too old: need 3.18 or n
 if [ "$ARCH" = native ]; then
   version_ge "$CMAKE_VER" 3.24 || die "cmake $CMAKE_VER is too old for --arch native: need 3.24 or newer"
 fi
-if ! command -v nvcc >/dev/null; then
-  for d in /usr/local/cuda/bin /usr/local/cuda-*/bin /opt/cuda/bin; do
-    [ -x "$d/nvcc" ] && { PATH=$d:$PATH; break; }
-  done
-fi
-command -v nvcc >/dev/null || die "no nvcc: install the CUDA toolkit 12.4 or newer, or put its bin folder on PATH"
-NVCC=$(nvcc --version | grep -oE 'release [0-9]+\.[0-9]+' | awk '{print $2}')
+NVCC_BIN=$(find_nvcc)
+[ -n "$NVCC_BIN" ] || die "no nvcc: install the CUDA toolkit 12.4 or newer, or put its bin folder on PATH"
+NVCC=$("$NVCC_BIN" --version 2>/dev/null | grep -oE 'release [0-9]+\.[0-9]+' | awk '{print $2}')
 case $NVCC in
   ''|[0-9].*|1[01].*|12.[0-3]) die "nvcc ${NVCC:-?} is too old, the branch needs CUDA 12.4 or newer" ;;
 esac
@@ -154,8 +150,7 @@ say "log     $LOG"
     ${CCACHE[@]+"${CCACHE[@]}"} \
   && cmake --build "$DIR/build" --config Release -j "$JOBS" --target llama-server; } >"$LOG" 2>&1 \
   || { tail -n 30 "$LOG" >&2; die "the build failed, the whole log is $LOG"; }
-SRV=$DIR/build/bin/llama-server
-[ -x "$SRV" ] || SRV=$DIR/build/bin/Release/llama-server.exe   # Visual Studio generator (Windows)
+SRV=$DIR/build/bin/Release/llama-server.exe
 [ -x "$SRV" ] || SRV=$DIR/build/bin/llama-server.exe
 [ -x "$SRV" ] || die "no llama-server after the build, see $LOG"
 "$SRV" --help 2>&1 | grep -q 'draft-mtp' || die "$SRV has no draft-mtp, this isn't the right tree"

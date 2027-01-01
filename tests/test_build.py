@@ -38,16 +38,14 @@ if [ "${1:-}" = "-S" ]; then
     prev=$a
   done
   if [ -n "$build" ]; then
-    mkdir -p "$build/bin"
-    printf '%s\\n' '#!/bin/sh' 'echo --spec-type draft-mtp' > "$build/bin/llama-server"
-    chmod +x "$build/bin/llama-server"
+    mkdir -p "$build/bin/Release"
+    printf '%s\\n' '#!/bin/sh' 'echo --spec-type draft-mtp' > "$build/bin/Release/llama-server.exe"
+    chmod +x "$build/bin/Release/llama-server.exe"
   fi
 fi
 exit 0
 """)
         self.stub("nvcc", '#!/bin/sh\necho "Cuda compilation tools, release 12.4, V12.4.131"\n')
-        # Force the Windows/MSVC branch (USE_PATCH=1) unless UNAME_OUT says otherwise.
-        self.stub("uname", '#!/bin/sh\necho "${UNAME_OUT:-MINGW64_NT-10.0}"\n')
         self.stub("git", """#!/bin/sh
 [ -n "${GIT_LOG:-}" ] && echo "$*" >> "$GIT_LOG"
 case " $* " in
@@ -97,6 +95,8 @@ exit 0
 
     def run_build(self, *args, env=None):
         e = dict(os.environ)
+        extra = dict(env or {})
+        path_tail = extra.pop("PATH", os.environ.get("PATH", ""))
         e.update({
             "GIT_LOG": str(self.git_log),
             "GIT_STATUS_COUNT": str(self.status_count),
@@ -108,8 +108,8 @@ exit 0
             "GIT_SECOND_STATUS": " M other.txt",
             "GIT_LOG_LINE": "8326b56 2026-12-22 tested commit",
         })
-        e.update(env or {})
-        e["PATH"] = str(self.bin) + os.pathsep + os.environ["PATH"]
+        e.update(extra)
+        e["PATH"] = str(self.bin) + os.pathsep + path_tail
         return subprocess.run([BASH, str(self.build), *args], capture_output=True,
                               text=True, timeout=30, env=e)
 
@@ -211,13 +211,6 @@ exit 0
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("doesn't apply to the tested commit", r.stderr)
 
-    def test_linux_build_does_not_apply_msvc_patch(self):
-        self.make_clone()
-        env = {"UNAME_OUT": "Linux", "GIT_FIRST_STATUS": "", "GIT_SECOND_STATUS": ""}
-        r = self.run_build("--dir", str(self.root / "clone"), env=env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn(" apply ", self.git_log.read_text())
-
     def test_build_rejects_bad_values_and_prints_log_before_build(self):
         self.assertEqual(self.run_build("--jobs", "08").returncode, 1)
         self.assertEqual(self.run_build("--arch", "native;bad").returncode, 1)
@@ -255,6 +248,20 @@ exit 0
                      "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
                      "-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache"):
             self.assertIn(flag, configure)
+
+    def test_nvcc_found_in_windows_cuda_folder_when_not_on_path(self):
+        (self.bin / "nvcc").unlink()
+        cuda = self.root / "cuda"
+        helpers.write_stub(cuda / "v12.4" / "bin", "nvcc.exe",
+                           "#!/bin/sh\necho 'Cuda compilation tools, release 12.4, V12.4.131'\n")
+        usr_bin = str(Path(shutil.which("grep")).parent)
+        clone = self.make_clone()
+        r = self.run_build("--jobs", "1", "--dir", str(clone),
+                           env={"GIT_FIRST_STATUS": "", "GIT_SECOND_STATUS": "",
+                                "QWEN4_CUDA_ROOT": cuda.as_posix(),
+                                "PATH": str(self.bin) + os.pathsep + usr_bin})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("built   ", r.stdout)
 
     def test_no_ccache_launchers_when_ccache_missing(self):
         if shutil.which("ccache"):

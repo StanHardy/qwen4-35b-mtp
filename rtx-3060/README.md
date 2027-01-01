@@ -67,11 +67,11 @@ Both accept `--probe-timeout SECS` for the timeout of each `probe.py` run (defau
 - `build.sh` clones the branch into `llama.cpp-3060/` and builds `llama-server` for CUDA arch 86, the RTX
   3060's. `--arch native` builds for the card in the machine, `--dir` puts the clone elsewhere, `--jobs`
   sets the compile jobs, `--repo URL` sets the clone source and `--ref BRANCH|COMMIT` sets the branch or
-  commit to build. It needs git, CMake 3.18 or newer, a C++17 compiler (MSVC with the CUDA toolkit on
-  Windows) and the CUDA toolkit 12.4 or newer, and it uses `ccache` automatically when `ccache` is on `PATH`.
-  A clone that is already at the wanted commit skips `git fetch` and checkout. On Windows Git Bash, `build.sh`
-  applies `msvc-fixes.patch` and builds `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh` finds
-  it. My builds took 13 and 25 minutes on about 6 CPU threads, the second a fresh clone from GitHub with the
+  commit to build. It needs Windows with Git Bash, git, CMake 3.18 or newer, Visual Studio Build Tools
+  (MSVC) and the CUDA toolkit 12.4 or newer, and it uses `ccache` automatically when `ccache` is on `PATH`.
+  A clone that is already at the wanted commit skips `git fetch` and checkout. `build.sh` applies
+  `msvc-fixes.patch` and builds `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh` finds it.
+  My builds took 13 and 25 minutes on about 6 CPU threads, the second a fresh clone from GitHub with the
   default 24 jobs.
 - `download.sh` gets the 32 GB UD-IQ4_XS into `qwen4/`, checks its sha256, and picks up where it was if you
   run it again after a dropped connection. It downloads in 4 parallel range requests with per-chunk resume,

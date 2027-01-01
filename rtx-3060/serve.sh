@@ -17,7 +17,7 @@
 #          --start-timeout SECS (default 1800), --api-key-file PATH, --api-key-env VAR, --log-keep N (default 10),
 #          --host H (default 127.0.0.1), --port N (default 8080), --model PATH (a quant's folder or its first .gguf shard),
 #          -- <more llama-server args>
-# Env: LLAMA_SERVER (default ./llama.cpp-3060/build/bin/llama-server, or the .exe under build/bin/Release on Windows),
+# Env: LLAMA_SERVER (default ./llama.cpp-3060/build/bin/Release/llama-server.exe),
 #      QWEN4_MODEL (same as --model), QWEN4_LOG_DIR (default ~/.cache/qwen4-35b-mtp), QWEN4_LOG_KEEP (default 10),
 #      QWEN4_PRESETS_FILE (default rtx-3060/presets.conf)
 #
@@ -254,7 +254,7 @@ fi
 # engine: the patched llama-server, which stock llama.cpp can stand in for with --stock
 SRV=${LLAMA_SERVER:-}
 if [ -z "$SRV" ]; then
-  for c in "$ROOT/llama.cpp-3060/build/bin/llama-server" "$ROOT/llama.cpp-3060/build/bin/Release/llama-server.exe" \
+  for c in "$ROOT/llama.cpp-3060/build/bin/Release/llama-server.exe" \
            "$ROOT/llama.cpp-3060/build/bin/llama-server.exe" "$(command -v llama-server 2>/dev/null)"; do
     if [ -n "$c" ] && [ -x "$c" ]; then SRV=$c; break; fi
   done
@@ -322,9 +322,7 @@ esac
 
 # RAM: the experts stay in system memory, pinned. The server takes about 19 GB after the start and up to 28 GB after
 # long prompts (two 32K starts on Dec 23: 22.3 and 27.7 GiB, the 1M preset 25.2 GiB)
-# QWEN4_MEMINFO is a test-only override for the RAM check; users rely on /proc/meminfo.
-MEMINFO=${QWEN4_MEMINFO:-/proc/meminfo}
-MEM_AVAIL=$(ram_available_mib "$MEMINFO")
+MEM_AVAIL=$(ram_available_mib)
 case $MEM_AVAIL in ''|*[!0-9]*) MEM_AVAIL='' ;; esac
 WARNINGS=()
 if [ -n "$MEM_AVAIL" ] && [ "$MEM_AVAIL" -gt 0 ] && [ "$MEM_AVAIL" -lt "$MIN_RAM_AVAIL_MIB" ]; then
@@ -449,7 +447,7 @@ if [ "$DRYRUN" = 1 ]; then
   exit 0
 fi
 port_in_use() {
-  local host=$HOST probe
+  local host=$HOST probe py
   case $host in
     0.0.0.0|'') probe=127.0.0.1 ;;
     ::|'[::]') probe=::1 ;;
@@ -457,7 +455,21 @@ port_in_use() {
     *) probe=$host ;;
   esac
   [ -n "$probe" ] || return 1
-  (exec 3<>"/dev/tcp/$probe/$PORT") 2>/dev/null
+  for py in python3 python; do
+    command -v "$py" >/dev/null 2>&1 || continue
+    "$py" - "$probe" "$PORT" <<'PY' 2>/dev/null
+import socket
+import sys
+try:
+    with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=0.3):
+        pass
+except OSError:
+    sys.exit(1)
+sys.exit(0)
+PY
+    return
+  done
+  return 1
 }
 port_in_use && die "port $PORT is already taken, pick another with --port"
 mkdir -p "$LOGDIR" || die "can't write logs to $LOGDIR"

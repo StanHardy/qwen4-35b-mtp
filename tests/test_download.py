@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -210,7 +209,7 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertFalse((self.root / MODEL_REL).exists())
         self.assertFalse(list(self.root.rglob("*.part.[0-9]*")))
 
-    @unittest.skipIf(os.name == "nt" and not shutil.which("ln"), "needs ln")
+    @unittest.skipUnless(shutil.which("ln"), "needs ln")
     def test_shared_table_is_hardlink(self):
         other = self.root / OTHER_REL
         other.parent.mkdir(parents=True)
@@ -221,7 +220,7 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertTrue(os.path.samefile(self.root / TABLE_REL, other))
         self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 4)
 
-    @unittest.skipIf(os.name == "nt" and not shutil.which("ln"), "needs ln")
+    @unittest.skipUnless(shutil.which("ln"), "needs ln")
     def test_hardlink_failure_never_symlinks(self):
         other = self.root / OTHER_REL
         other.parent.mkdir(parents=True)
@@ -372,7 +371,7 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertIn("--progress-interval", r.stderr)
         self.assertFalse((self.root / "curl.log").exists())
 
-    @unittest.skipIf(os.name == "nt" and not shutil.which("ln"), "needs ln")
+    @unittest.skipUnless(shutil.which("ln"), "needs ln")
     def test_hardlink_race_does_not_delete_concurrent_destination(self):
         other = self.root / OTHER_REL
         other.parent.mkdir(parents=True)
@@ -476,48 +475,6 @@ exit 1
         marker = out / (str(MODEL_REL) + ".verified")
         fields = marker.read_text(encoding="utf-8").rstrip("\n").split("\t")
         self.assertEqual(fields[3], (out / MODEL_REL).as_posix())
-
-    @unittest.skipIf(os.name == "nt", "POSIX signal cleanup")
-    def test_sigterm_stops_workers_and_keeps_chunks(self):
-        ready, pid_log = self.root / "worker.ready", self.root / "curl.pids"
-        env = dict(os.environ)
-        env.update({
-            "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
-            "CURL_LOG": str(self.root / "curl.log"),
-            "LN_LOG": str(self.root / "ln.log"),
-            "CURL_WAIT": "1",
-            "CURL_READY": str(ready),
-            "CURL_PIDS": str(pid_log),
-        })
-        proc = subprocess.Popen([BASH, str(self.script), "--no-check"], stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, env=env)
-        pids = []
-        try:
-            deadline = time.time() + 10
-            while time.time() < deadline and not (ready.exists() and pid_log.exists()
-                                                   and len(pid_log.read_text().split()) >= 4):
-                if proc.poll() is not None:
-                    self.fail("download.sh exited early: " + proc.stderr.read())
-                time.sleep(0.05)
-            self.assertTrue(pid_log.exists() and len(pid_log.read_text().split()) >= 4,
-                            "four range workers did not start")
-            pids = [int(value) for value in pid_log.read_text().split()]
-            proc.terminate()
-            out, err = proc.communicate(timeout=10)
-            self.assertEqual(proc.returncode, 130, out + err)
-            self.assertTrue(list((self.root / "qwen4").rglob("*.part.*")))
-            for pid in pids:
-                with self.assertRaises(OSError):
-                    os.kill(pid, 0)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            for pid in pids:
-                try:
-                    os.kill(pid, 9)
-                except OSError:
-                    pass
 
     def test_ignored_ranges_fall_back_to_single_stream(self):
         r = self.run_small("--no-check", env={"RANGE_IGNORED": "1"})

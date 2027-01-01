@@ -23,7 +23,8 @@ GOOD_STUBS = {
                f"exec {REAL_PYTHON} \"$@\"\n",
     "cmake": "#!/bin/sh\necho 'cmake version 3.28.1'\n",
     "nvcc": "#!/bin/sh\necho 'Cuda compilation tools, release 12.4, V12.4.131'\n",
-    "c++": "#!/bin/sh\nexit 0\n",
+    "cl": "#!/bin/sh\nexit 0\n",
+    "powershell.exe": "#!/bin/sh\necho 64000000\n",
     "nvidia-smi": "#!/bin/sh\necho 'NVIDIA GeForce RTX 3060, 12288, 12000'\n",
     "df": "#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nfake 999999999 0 500000000 1%% /\\n'\n",
 }
@@ -36,8 +37,6 @@ class DoctorTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.meminfo = self.root / "meminfo"
-        self.meminfo.write_text("MemTotal:       65536000 kB\nMemAvailable:   64000000 kB\n")
 
     def make_stubs(self, overrides=None, omit=()):
         for path in self.bin.iterdir():
@@ -52,7 +51,6 @@ class DoctorTest(unittest.TestCase):
     def run_doctor(self, *args, env=None, system_path=True):
         e = dict(os.environ)
         e["PATH"] = str(self.bin) + (os.pathsep + e["PATH"] if system_path else "")
-        e["QWEN4_DOCTOR_MEMINFO"] = str(self.meminfo)
         e.update(env or {})
         return subprocess.run([BASH, str(DOCTOR), *args], capture_output=True,
                               text=True, timeout=30, env=e)
@@ -97,8 +95,7 @@ class DoctorTest(unittest.TestCase):
         self.assertNotIn("fail  GPU", r.stdout)
 
     def test_json_low_ram_warning(self):
-        self.meminfo.write_text("MemAvailable:   16000000 kB\n")
-        self.make_stubs()
+        self.make_stubs({"powershell.exe": "#!/bin/sh\necho 16000000\n"})
         r = self.run_doctor("--json")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         data = json.loads(r.stdout)
@@ -109,9 +106,9 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(ram["status"], "warn")
         self.assertIn("15625 MiB available", ram["message"])
 
-    def test_json_missing_meminfo_note(self):
-        self.make_stubs()
-        r = self.run_doctor("--json", env={"QWEN4_DOCTOR_MEMINFO": str(self.root / "missing-meminfo")})
+    def test_json_missing_ram_tools_note(self):
+        self.make_stubs(omit=("powershell.exe", "wmic.exe"))
+        r = self.run_doctor("--json", system_path=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         data = json.loads(r.stdout)
         self.assertEqual(data["note_count"], 1)
@@ -154,6 +151,17 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("nvcc 12.3 is too old", r.stdout)
         self.assertIn("12.4 or newer", r.stdout)
+
+    def test_nvcc_found_in_windows_cuda_folder_when_not_on_path(self):
+        cuda = self.root / "cuda"
+        nvcc = cuda / "v12.4" / "bin" / "nvcc.exe"
+        helpers.write_stub(nvcc.parent, "nvcc.exe",
+                           "#!/bin/sh\necho 'Cuda compilation tools, release 12.4, V12.4.131'\n")
+        self.make_stubs(omit=("nvcc",))
+        r = self.run_doctor(env={"QWEN4_CUDA_ROOT": cuda.as_posix()}, system_path=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("ok    nvcc: 12.4 (", r.stdout)
+        self.assertIn(nvcc.as_posix(), r.stdout)
 
     def test_old_cmake_fails(self):
         self.make_stubs({"cmake": "#!/bin/sh\necho 'cmake version 3.10.2'\n"})
@@ -203,28 +211,25 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("1 warning(s)", r.stdout)
 
     def test_low_ram_warns(self):
-        self.meminfo.write_text("MemAvailable:   16000000 kB\n")
-        self.make_stubs()
+        self.make_stubs({"powershell.exe": "#!/bin/sh\necho 16000000\n"})
         r = self.run_doctor()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("warn  RAM: 15625 MiB available", r.stdout)
 
-    def test_windows_ram_fallback_reads_powershell(self):
-        self.meminfo.write_text("MemTotal:       65536000 kB\n")
+    def test_ram_reads_powershell(self):
         self.make_stubs({"powershell.exe": "#!/bin/sh\necho 64000000\n"})
         r = self.run_doctor()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ok    RAM: 62500 MiB available", r.stdout)
 
-    def test_windows_ram_fallback_warns_below_28000(self):
-        self.meminfo.write_text("MemTotal:       65536000 kB\n")
+    def test_ram_warns_below_28000(self):
         self.make_stubs({"powershell.exe": "#!/bin/sh\necho 16000000\n"})
         r = self.run_doctor()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("warn  RAM: 15625 MiB available", r.stdout)
 
     def test_missing_compiler_fails(self):
-        self.make_stubs(omit=("c++", "g++", "clang++", "cl", "cl.exe"))
+        self.make_stubs(omit=("cl", "cl.exe"))
         r = self.run_doctor(env={"QWEN4_DOCTOR_VSWHERE": str(self.root / "no-vswhere")},
                             system_path=False)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -234,14 +239,14 @@ class DoctorTest(unittest.TestCase):
         vswhere = self.root / "vswhere"
         vswhere.write_text("#!/bin/sh\necho 'C:\\\\Program Files\\\\Microsoft Visual Studio\\\\2022\\\\BuildTools'\n")
         os.chmod(vswhere, stat.S_IRWXU)
-        self.make_stubs(omit=("c++", "g++", "clang++", "cl", "cl.exe"))
+        self.make_stubs(omit=("cl", "cl.exe"))
         r = self.run_doctor(env={"QWEN4_DOCTOR_VSWHERE": str(vswhere)}, system_path=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ok    C++ compiler: MSVC", r.stdout)
 
-    def test_missing_meminfo_skips_ram(self):
-        self.make_stubs()
-        r = self.run_doctor(env={"QWEN4_DOCTOR_MEMINFO": str(self.root / "missing-meminfo")})
+    def test_missing_ram_tools_skips_ram(self):
+        self.make_stubs(omit=("powershell.exe", "wmic.exe"))
+        r = self.run_doctor(system_path=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("RAM skipped:", r.stdout)
         self.assertNotIn("fail  RAM", r.stdout)
@@ -307,8 +312,7 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("unknown preset nope", preset["message"])
 
     def test_preset_text_mode_and_ram_warning(self):
-        self.meminfo.write_text("MemAvailable:   16000000 kB\n")
-        self.make_stubs()
+        self.make_stubs({"powershell.exe": "#!/bin/sh\necho 16000000\n"})
         r = self.run_doctor("--preset", "64k")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("warn  preset 64k:", r.stdout)

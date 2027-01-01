@@ -322,6 +322,7 @@ class ParserParityTest(unittest.TestCase):
                             "  --version) echo 'version: 1 (build 1, commit abcdef1)'; exit 0 ;;\n"
                             "esac\nexit 0\n",
             "nvidia-smi": "#!/bin/sh\necho 'Test GPU, 12288, 12000'\n",
+            "powershell.exe": "#!/bin/sh\necho 64000000\n",
         }
         for name, body in stubs.items():
             path = bindir / name

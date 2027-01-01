@@ -41,15 +41,34 @@ class LibTest(unittest.TestCase):
         self.assertIn("card.conf", r.stderr)
         self.assertIn("REF_FREE_MIB", r.stderr)
 
-    def test_ram_available_prefers_memavailable_and_falls_back(self):
-        mem = self.tmp / "meminfo"
-        mem.write_text("MemTotal: 1000 kB\nMemAvailable: 2048 kB\n", encoding="utf-8")
-        self.assertEqual(self.run_lib('ram_available_mib "$1"', mem).stdout.strip(), "2")
-        empty = self.tmp / "no-avail"
-        empty.write_text("MemTotal: 1000 kB\n", encoding="utf-8")
+    def test_find_nvcc_prefers_path(self):
+        helpers.write_stub(self.bin, "nvcc", "#!/bin/sh\nexit 0\n")
+        r = self.run_lib("find_nvcc", env={"PATH": str(self.bin)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.strip().endswith("/nvcc"), r.stdout)
+
+    def test_find_nvcc_falls_back_to_windows_cuda_folder(self):
+        cuda = self.tmp / "cuda"
+        nvcc = helpers.write_stub(cuda / "v12.4" / "bin", "nvcc.exe", "#!/bin/sh\nexit 0\n")
+        r = self.run_lib("find_nvcc", env={"PATH": str(self.bin), "QWEN4_CUDA_ROOT": cuda.as_posix()})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), nvcc.as_posix())
+        r = self.run_lib("find_nvcc", env={"PATH": str(self.bin),
+                                          "QWEN4_CUDA_ROOT": (self.tmp / "none").as_posix()})
+        self.assertEqual(r.stdout, "")
+
+    def test_ram_available_reads_powershell(self):
         helpers.write_stub(self.bin, "powershell.exe", "#!/bin/sh\necho 3145728\n")
         env = {"PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}"}
-        self.assertEqual(self.run_lib('ram_available_mib "$1"', empty, env=env).stdout.strip(), "3072")
+        self.assertEqual(self.run_lib("ram_available_mib", env=env).stdout.strip(), "3072")
+
+    def test_ram_available_falls_back_to_wmic(self):
+        helpers.write_stub(self.bin, "wmic.exe", "#!/bin/sh\necho 'FreePhysicalMemory=2097152'\n")
+        self.assertEqual(self.run_lib("ram_available_mib", env={"PATH": str(self.bin)}).stdout.strip(),
+                         "2048")
+
+    def test_ram_available_empty_without_windows_tools(self):
+        self.assertEqual(self.run_lib("ram_available_mib", env={"PATH": str(self.bin)}).stdout, "")
 
     def test_json_escape_controls_quotes_and_backslash(self):
         r = self.run_lib('json_escape "$1"', 'a"b\\c\n\t\x01')

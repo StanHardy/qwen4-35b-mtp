@@ -7,7 +7,7 @@
 #   ./rtx-3060/doctor.sh --help            show this help
 #
 # It checks git, curl, Python 3, CMake 3.18+, nvcc (CUDA 12.4+), a C++17 compiler, nvidia-smi against the VRAM
-# limits in rtx-3060/card.conf, RAM against the limit there (reads /proc/meminfo, or Windows PowerShell) and free disk at
+# limits in rtx-3060/card.conf, RAM against the limit there (reads Windows PowerShell or WMIC) and free disk at
 # the repo root (about 32 GB for one model; about 60 GB with both models).
 # It exits 0 when no check fails, 1 otherwise, and never loads a model or needs a GPU for --help.
 set -u -o pipefail
@@ -87,9 +87,6 @@ if [ ! -r "$CACHE_LIB" ]; then
 fi
 # shellcheck source=rtx-3060/moe-cache.sh
 . "$CACHE_LIB"
-WINDOWS=0
-case ${OSTYPE:-} in msys*|cygwin*|win32*) WINDOWS=1 ;; esac
-
 # git and curl
 if command -v git >/dev/null 2>&1; then
   ok git "git: $(command -v git)"
@@ -147,15 +144,8 @@ else
   fail cmake "cmake not found: install CMake 3.18 or newer (pip install cmake works)"
 fi
 
-# nvcc: PATH first, then the usual CUDA folders like build.sh
-NVCC=''
-if command -v nvcc >/dev/null 2>&1; then
-  NVCC=$(command -v nvcc)
-else
-  for d in /usr/local/cuda/bin /usr/local/cuda-*/bin /opt/cuda/bin; do
-    if [ -x "$d/nvcc" ]; then NVCC="$d/nvcc"; break; fi
-  done
-fi
+# nvcc: PATH first, then the standard CUDA toolkit folder on Windows
+NVCC=$(find_nvcc)
 if [ -z "$NVCC" ]; then
   fail nvcc "nvcc not found: install the CUDA toolkit 12.4 or newer, or add its bin folder to PATH"
 else
@@ -172,9 +162,9 @@ else
   fi
 fi
 
-# C++ compiler. CMake can find MSVC even when cl is not on PATH on Windows, so also ask vswhere.
+# C++ compiler: CMake can find MSVC even when cl is not on PATH, so also ask vswhere.
 CXX=''
-for c in c++ g++ clang++ cl cl.exe; do
+for c in cl cl.exe; do
   if command -v "$c" >/dev/null 2>&1; then CXX=$c; break; fi
 done
 if [ -n "$CXX" ]; then
@@ -190,7 +180,7 @@ else
   }
   if [ -n "${QWEN4_DOCTOR_VSWHERE:-}" ]; then
     if check_vswhere "$QWEN4_DOCTOR_VSWHERE"; then VS=$QWEN4_DOCTOR_VSWHERE; fi
-  elif [ "$WINDOWS" = 1 ]; then
+  else
     for v in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
              "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
       if check_vswhere "$v"; then VS=$v; break; fi
@@ -198,10 +188,8 @@ else
   fi
   if [ -n "$VS" ]; then
     ok compiler "C++ compiler: MSVC (Visual Studio Build Tools found by vswhere; CMake finds it, cl is just not on PATH)"
-  elif [ "$WINDOWS" = 1 ]; then
-    fail compiler "C++ compiler not found on PATH (c++, g++, clang++, cl): install Visual Studio Build Tools with the C++ workload (CMake finds MSVC via vswhere even when cl is not on PATH), or install MinGW g++"
   else
-    fail compiler "C++ compiler not found on PATH (c++, g++, clang++, cl): install a C++17 compiler (build-essential, Xcode command line tools, or your distro's g++)"
+    fail compiler "C++ compiler not found on PATH (cl): install Visual Studio Build Tools with the C++ workload and run doctor.sh from Git Bash (CMake finds MSVC via vswhere even when cl is not on PATH)"
   fi
 fi
 
@@ -234,12 +222,8 @@ else
   fi
 fi
 
-# System RAM: shared MemAvailable/PowerShell/WMIC helper.
-# QWEN4_DOCTOR_MEMINFO is a test-only override for the RAM check; users rely on /proc/meminfo.
-MEMINFO=${QWEN4_DOCTOR_MEMINFO:-/proc/meminfo}
-MEM_READ=0
-[ -r "$MEMINFO" ] && MEM_READ=1
-MEM_MIB=$(ram_available_mib "$MEMINFO")
+# System RAM: Windows PowerShell or WMIC.
+MEM_MIB=$(ram_available_mib)
 case $MEM_MIB in ''|*[!0-9]*) MEM_MIB='' ;; esac
 if [[ ${MEM_MIB:-} =~ ^[0-9]+$ ]]; then
   if [ "$MEM_MIB" -lt "$MIN_RAM_AVAIL_MIB" ]; then
@@ -247,10 +231,8 @@ if [[ ${MEM_MIB:-} =~ ^[0-9]+$ ]]; then
   else
     ok ram "RAM: $MEM_MIB MiB available"
   fi
-elif [ "$MEM_READ" = 1 ]; then
-  note ram "RAM skipped: no MemAvailable line in $MEMINFO (32 GB RAM is the floor)"
 else
-  note ram "RAM skipped: $MEMINFO is not readable (on Windows check 32 GB RAM yourself; the server needs 32 GB)"
+  note ram "RAM skipped: PowerShell or WMIC returned no free memory (on Windows check 32 GB RAM yourself; the server needs 32 GB)"
 fi
 
 # The chosen preset, if any: static settings and how serve.sh would size the MoE cache.

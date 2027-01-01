@@ -26,29 +26,33 @@ version_ge() { # VERSION MIN
   return 0
 }
 
-ram_available_mib() { # [MEMFILE]
-  # QWEN4_MEMINFO is a test-only override; users rely on /proc/meminfo or the Windows fallback.
-  local default_file=${QWEN4_MEMINFO:-/proc/meminfo}
-  local mem_file=${1:-$default_file}
-  local kib='' out='' readable=0
-  if [ -r "$mem_file" ]; then
-    readable=1
-    kib=$(awk '/^MemAvailable:/ {print $2; exit}' "$mem_file" 2>/dev/null || true)
+find_nvcc() {
+  # Windows: PATH first, then the standard CUDA toolkit folder (QWEN4_CUDA_ROOT overrides it in tests).
+  local nvcc='' d
+  if command -v nvcc >/dev/null 2>&1; then
+    nvcc=$(command -v nvcc)
+  else
+    for d in "${QWEN4_CUDA_ROOT:-/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA}"/v*/bin; do
+      if [ -x "$d/nvcc.exe" ]; then nvcc="$d/nvcc.exe"; break; fi
+    done
   fi
-  case $kib in ''|*[!0-9]*) kib='' ;; esac
-  if [ -z "$kib" ] && { [ "$readable" = 1 ] || [ "$mem_file" = "/proc/meminfo" ]; }; then
-    if command -v powershell.exe >/dev/null 2>&1; then
-      out=$(powershell.exe -NoProfile -NonInteractive -Command \
-        '(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory' 2>/dev/null || true)
-      out=${out//$'\r'/}
-      out=${out//[[:space:]]/}
-      case $out in ''|*[!0-9]*) ;; *) kib=$out ;; esac
-    fi
-    if [ -z "$kib" ] && command -v wmic.exe >/dev/null 2>&1; then
-      out=$(wmic.exe OS get FreePhysicalMemory /Value 2>/dev/null || true)
-      out=${out//$'\r'/}
-      if [[ $out =~ FreePhysicalMemory=([0-9]+) ]]; then kib=${BASH_REMATCH[1]}; fi
-    fi
+  printf '%s' "$nvcc"
+}
+
+ram_available_mib() {
+  # Windows: free physical memory in KiB from PowerShell, or WMIC as a fallback.
+  local out='' kib=''
+  if command -v powershell.exe >/dev/null 2>&1; then
+    out=$(powershell.exe -NoProfile -NonInteractive -Command \
+      '(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory' 2>/dev/null || true)
+    out=${out//$'\r'/}
+    out=${out//[[:space:]]/}
+    case $out in ''|*[!0-9]*) ;; *) kib=$out ;; esac
+  fi
+  if [ -z "$kib" ] && command -v wmic.exe >/dev/null 2>&1; then
+    out=$(wmic.exe OS get FreePhysicalMemory /Value 2>/dev/null || true)
+    out=${out//$'\r'/}
+    if [[ $out =~ FreePhysicalMemory=([0-9]+) ]]; then kib=${BASH_REMATCH[1]}; fi
   fi
   case $kib in ''|*[!0-9]*) return 0 ;; esac
   printf '%s' "$((10#$kib / 1024))"

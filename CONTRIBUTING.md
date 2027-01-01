@@ -25,8 +25,9 @@ by `serve.sh` and `doctor.sh` lives in `rtx-3060/moe-cache.sh`).
 
 ## Tests
 
-The unit tests use stubs for the GPU, `llama-server`, `curl` and `nvidia-smi`, so they need no GPU, model
-weights or internet access (the serverctl and smoke tests use small local loopback fake servers). Run
+The checks run on Windows with Git Bash. The unit tests use stubs for the GPU, `llama-server`, `curl` and
+`nvidia-smi`, so they need no GPU, model weights or internet access (the serverctl and smoke tests use small
+local loopback fake servers). Run
 `python3 check.py` for all local checks in one step: Python compile, `bash -n`, preset validation, table check
 and the full test suite. `python3 check.py --fast` skips the slow test modules (`test_serve`, `test_download`,
 `test_paired`, `test_smoke`, `test_serverctl`) for a quicker check. You can also run
