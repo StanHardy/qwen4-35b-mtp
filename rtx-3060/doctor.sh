@@ -17,18 +17,6 @@ JSON=0
 PRESET_NAME=''
 CHECKS=''
 
-num() { local n=$1 out=''; while [ ${#n} -gt 3 ]; do out=",${n:${#n}-3}$out"; n=${n:0:${#n}-3}; done; printf '%s' "$n$out"; }
-
-json_escape() {
-  local s=$1
-  s=${s//\\/\\\\}
-  s=${s//\"/\\\"}
-  s=${s//$'\t'/\\t}
-  s=${s//$'\r'/\\r}
-  s=${s//$'\n'/\\n}
-  printf '%s' "$s"
-}
-
 record() { # STATUS NAME MESSAGE
   local status=$1 name=$2 message=$3 pad item
   case $status in
@@ -56,31 +44,14 @@ trim() {
   printf '%s' "$s"
 }
 
-# ver_ge VERSION MIN: true when VERSION is at least MIN, comparing dotted numbers.
-ver_ge() {
-  local v=$1 min=$2 x y i
-  local IFS=.
-  local -a a b
-  read -r -a a <<< "$v"
-  read -r -a b <<< "$min"
-  for i in 0 1 2; do
-    x=${a[i]:-0}
-    y=${b[i]:-0}
-    [[ $x =~ ^[0-9]+$ ]] || x=0
-    [[ $y =~ ^[0-9]+$ ]] || y=0
-    x=$((10#$x))
-    y=$((10#$y))
-    if ((x > y)); then return 0; fi
-    if ((x < y)); then return 1; fi
-  done
-  return 0
-}
-
 while [ $# -gt 0 ]; do
   case $1 in
     --json) JSON=1 ;;
     --preset)
-      [ $# -ge 2 ] && [ -n "$2" ] || { printf 'doctor.sh: --preset needs a name (see ./rtx-3060/doctor.sh --help)\n' >&2; exit 2; }
+      if [ $# -lt 2 ] || [ -z "$2" ] || [[ $2 == -* ]]; then
+        printf 'doctor.sh: --preset needs a name (see ./rtx-3060/doctor.sh --help)\n' >&2
+        exit 2
+      fi
       PRESET_NAME=$2
       shift ;;
     -h|--help) sed -n '2,/^set -u -o pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -96,13 +67,19 @@ case $src in
 esac
 HERE=$(cd "$here_dir" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
+LIB="$HERE/lib.sh"
+if [ ! -r "$LIB" ]; then
+  printf "doctor.sh: can't read %s\n" "$LIB" >&2
+  exit 2
+fi
+# shellcheck source=rtx-3060/lib.sh
+. "$LIB" || { printf "doctor.sh: can't read %s\n" "$LIB" >&2; exit 2; }
 CARD_FILE="$HERE/card.conf"
 if [ ! -r "$CARD_FILE" ]; then
   printf "doctor.sh: can't read %s\n" "$CARD_FILE" >&2
   exit 2
 fi
-# shellcheck source=rtx-3060/card.conf
-. "$CARD_FILE"
+load_card_conf "$CARD_FILE" || exit 2
 CACHE_LIB="$HERE/moe-cache.sh"
 if [ ! -r "$CACHE_LIB" ]; then
   printf "doctor.sh: can't read %s\n" "$CACHE_LIB" >&2
@@ -125,26 +102,31 @@ else
   fail curl "curl not found: install curl and put it on PATH"
 fi
 
-# Python 3: python3 or python
+# Python 3.7 or newer: python3 or python
 PY='' PY_VER='' PY_SEEN=''
 for p in python3 python; do
   if command -v "$p" >/dev/null 2>&1; then
     out=$("$p" --version 2>&1 || true)
     first=${out%%$'\n'*}
-    if [[ $first =~ ([0-9]+)\.([0-9]+) ]] && [ "${BASH_REMATCH[1]}" -ge 3 ]; then
-      PY=$p
-      PY_VER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-      break
+    if [[ $first =~ ([0-9]+\.[0-9]+(\.[0-9]+)?) ]]; then
+      ver=${BASH_REMATCH[1]}
+      if version_ge "$ver" 3.7; then
+        PY=$p
+        PY_VER=$ver
+        break
+      fi
+      PY_SEEN="$p reports: $first"
+    else
+      PY_SEEN="$p reports: $first"
     fi
-    PY_SEEN="$p reports: $first"
   fi
 done
 if [ -n "$PY" ]; then
   ok python "python: $PY $PY_VER"
 elif [ -n "$PY_SEEN" ]; then
-  fail python "Python 3 not found ($PY_SEEN): install Python 3 and put python3 or python on PATH"
+  fail python "Python 3.7 or newer not found ($PY_SEEN): install Python 3.7 or newer and put python3 or python on PATH"
 else
-  fail python "Python 3 not found: install Python 3 and put python3 or python on PATH"
+  fail python "Python 3.7 or newer not found: install Python 3.7 or newer and put python3 or python on PATH"
 fi
 
 # CMake 3.18 or newer
@@ -153,7 +135,7 @@ if command -v cmake >/dev/null 2>&1; then
   first=${out%%$'\n'*}
   if [[ $first =~ version\ ([0-9]+(\.[0-9]+)+) ]]; then
     v=${BASH_REMATCH[1]}
-    if ver_ge "$v" 3.18; then
+    if version_ge "$v" 3.18; then
       ok cmake "cmake: $v"
     else
       fail cmake "cmake $v is too old: need 3.18 or newer (pip install -U cmake works)"
@@ -180,7 +162,7 @@ else
   out=$("$NVCC" --version 2>&1 || true)
   if [[ $out =~ release\ ([0-9]+)\.([0-9]+) ]]; then
     v="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-    if ver_ge "$v" 12.4; then
+    if version_ge "$v" 12.4; then
       ok nvcc "nvcc: $v ($NVCC)"
     else
       fail nvcc "nvcc $v is too old: the branch needs CUDA 12.4 or newer ($NVCC)"
@@ -252,33 +234,13 @@ else
   fi
 fi
 
-# System RAM: /proc/meminfo on Linux, or Windows PowerShell/wmic when MemAvailable is absent
+# System RAM: shared MemAvailable/PowerShell/WMIC helper
 MEMINFO=${QWEN4_DOCTOR_MEMINFO:-/proc/meminfo}
-MEM_KB='' MEM_READ=0 MEM_MIB=''
-if [ -r "$MEMINFO" ]; then
-  MEM_READ=1
-  while IFS=: read -r key value; do
-    if [ "$key" = "MemAvailable" ]; then
-      IFS=' ' read -r MEM_KB _ <<< "$value"
-      break
-    fi
-  done < "$MEMINFO"
-fi
-if ! [[ ${MEM_KB:-} =~ ^[0-9]+$ ]] && { [ "$MEM_READ" = 1 ] || [ "$MEMINFO" = "/proc/meminfo" ]; }; then
-  if command -v powershell.exe >/dev/null 2>&1; then
-    out=$(powershell.exe -NoProfile -NonInteractive -Command '(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory' 2>/dev/null || true)
-    out=${out//$'\r'/}
-    out=${out//[[:space:]]/}
-    if [[ $out =~ ^[0-9]+$ ]]; then MEM_KB=$out; fi
-  fi
-  if ! [[ ${MEM_KB:-} =~ ^[0-9]+$ ]] && command -v wmic.exe >/dev/null 2>&1; then
-    out=$(wmic.exe OS get FreePhysicalMemory /Value 2>/dev/null || true)
-    out=${out//$'\r'/}
-    if [[ $out =~ FreePhysicalMemory=([0-9]+) ]]; then MEM_KB=${BASH_REMATCH[1]}; fi
-  fi
-fi
-if [[ ${MEM_KB:-} =~ ^[0-9]+$ ]]; then
-  MEM_MIB=$((MEM_KB / 1024))
+MEM_READ=0
+[ -r "$MEMINFO" ] && MEM_READ=1
+MEM_MIB=$(ram_available_mib "$MEMINFO")
+case $MEM_MIB in ''|*[!0-9]*) MEM_MIB='' ;; esac
+if [[ ${MEM_MIB:-} =~ ^[0-9]+$ ]]; then
   if [ "$MEM_MIB" -lt "$MIN_RAM_AVAIL_MIB" ]; then
     warn ram "RAM: $MEM_MIB MiB available: below $(num "$MIN_RAM_AVAIL_MIB") MiB; the server takes about 19 GB after the start and up to 28 GB after long prompts (32 GB is the floor)"
   else
@@ -348,8 +310,8 @@ if [ -n "$PRESET_NAME" ]; then
   fi
 fi
 
-# Free disk at the repo root: about 32 GB for the official model, 52.6 GB with the uncensored model too.
-NEED_KB=$((32000000000 / 1024))
+# Free disk at the repo root: MIN_FREE_DISK_GB from card.conf (about 60 GB with both models too).
+NEED_KB=$((MIN_FREE_DISK_GB * 1000000000 / 1024))
 if command -v df >/dev/null 2>&1; then
   df_out=$(df -Pk "$ROOT" 2>/dev/null || true)
   FREE_KB=''
@@ -363,13 +325,13 @@ if command -v df >/dev/null 2>&1; then
   else
     FREE_GB=$((FREE_KB * 1024 / 1000000000))
     if [ "$FREE_KB" -lt "$NEED_KB" ]; then
-      fail disk "disk: ${FREE_GB} GB free at $ROOT: need about 32 GB for the official model plus space for the llama.cpp build (52.6 GB with the uncensored model too)"
+      fail disk "disk: ${FREE_GB} GB free at $ROOT: need at least ${MIN_FREE_DISK_GB} GB for the official model plus space for the llama.cpp build (about 60 GB with the uncensored model too)"
     else
-      ok disk "disk: ${FREE_GB} GB free at $ROOT (official model needs about 32 GB; both models need 52.6 GB)"
+      ok disk "disk: ${FREE_GB} GB free at $ROOT (official model needs at least ${MIN_FREE_DISK_GB} GB; about 60 GB with both models)"
     fi
   fi
 else
-  fail disk "df not found: check free disk at $ROOT yourself (need about 32 GB; 52.6 GB with the uncensored model too)"
+  fail disk "df not found: check free disk at $ROOT yourself (need at least ${MIN_FREE_DISK_GB} GB; about 60 GB with both models)"
 fi
 
 if [ "$JSON" = 1 ]; then

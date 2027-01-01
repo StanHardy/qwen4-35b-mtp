@@ -170,14 +170,14 @@ class DoctorTest(unittest.TestCase):
                          "python": "#!/bin/sh\necho 'Python 2.7.18'\n"})
         r = self.run_doctor()
         self.assertEqual(r.returncode, 1)
-        self.assertIn("Python 3 not found", r.stdout)
+        self.assertIn("Python 3.7 or newer not found", r.stdout)
         self.assertIn("Python 2.7.18", r.stdout)
 
     def test_missing_python_fails(self):
         self.make_stubs(omit=("python3", "python"))
         r = self.run_doctor(system_path=False)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("Python 3 not found", r.stdout)
+        self.assertIn("Python 3.7 or newer not found", r.stdout)
 
     def test_missing_gpu_fails(self):
         self.make_stubs({"nvidia-smi": "#!/bin/sh\nexit 1\n"})
@@ -254,8 +254,8 @@ class DoctorTest(unittest.TestCase):
         r = self.run_doctor()
         self.assertEqual(r.returncode, 1)
         self.assertIn("fail  disk:", r.stdout)
-        self.assertIn("need about 32 GB", r.stdout)
-        self.assertIn("52.6 GB", r.stdout)
+        self.assertIn("need at least 40 GB", r.stdout)
+        self.assertIn("60 GB", r.stdout)
 
     def test_preset_json_ok_and_order(self):
         self.make_stubs()
@@ -387,6 +387,51 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(preset["status"], "ok")
         self.assertIn("preset other: 4,096 window", preset["message"])
         self.assertIn("MoE cache 1,000 MiB", preset["message"])
+
+    def test_preset_rejects_option_looking_value(self):
+        self.make_stubs()
+        r = self.run_doctor("--preset", "--json")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--preset needs a name", r.stderr)
+
+    def test_disk_uses_card_floors(self):
+        df = ("#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n"
+              "fake 999999999 0 39000000 1%% /\\n'\n")
+        self.make_stubs({"df": df})
+        low = self.run_doctor("--json")
+        disk = next(c for c in json.loads(low.stdout)["checks"] if c["name"] == "disk")
+        self.assertEqual(disk["status"], "fail")
+        self.assertIn(f"{LIMITS['MIN_FREE_DISK_GB']} GB", disk["message"])
+        high = df.replace("39000000", "41000000")
+        self.make_stubs({"df": high})
+        self.assertEqual(self.run_doctor("--json").returncode, 0)
+
+    def test_python_36_is_rejected_and_python_fallback_works(self):
+        self.make_stubs({"python3": "#!/bin/sh\necho 'Python 3.6.8'\n",
+                         "python": "#!/bin/sh\necho 'Python 3.11.9'\n"})
+        r = self.run_doctor("--json")
+        py = next(c for c in json.loads(r.stdout)["checks"] if c["name"] == "python")
+        self.assertEqual(py["status"], "ok")
+        self.assertIn("3.11.9", py["message"])
+
+    def test_bad_card_conf_fails_cleanly_without_json_traceback(self):
+        tree = helpers.copy_rtx_tree(self.root / "bad-card")
+        (tree / "rtx-3060" / "card.conf").write_text("REF_FREE_MIB=06000\n", encoding="utf-8")
+        r = subprocess.run([BASH, str(tree / "rtx-3060" / "doctor.sh"), "--json"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("card.conf", r.stderr)
+
+    def test_json_escaping_handles_control_bytes(self):
+        self.make_stubs({"nvidia-smi": "#!/bin/sh\nprintf 'NVIDIA \"RTX\" \x013060, 12288, N/A\\n'\n"})
+        r = self.run_doctor("--json")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        gpu = next(c for c in data["checks"] if c["name"] == "gpu")
+        self.assertEqual(gpu["status"], "fail")
+        self.assertIn('NVIDIA "RTX"', gpu["message"])
+        self.assertIn("\x01", gpu["message"])
 
 
 if __name__ == "__main__":
