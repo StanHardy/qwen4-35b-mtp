@@ -111,7 +111,8 @@ start with the chosen preset and MoE cache
 `download.sh` prints progress during its 4 parallel range requests: total size and percent, each chunk, speed
 and a rough time left. `--progress-interval SECS` sets the interval (default 2; 0 shows only start and
 finish), and `--quiet`/`-q` hides the progress lines and the single-stream curl bar for scripts while errors
-stay on stderr.
+stay on stderr. A dropped connection resumes where it stopped, with retry delays of 3, 6, 12 and 24 seconds;
+each retry reports the saved bytes or chunk.
 
 `./rtx-3060/serve.sh --dry-run` prints the resolved engine, GPU, model, URL, cache and exact llama-server
 command without starting it. `--dry-run --json` prints one JSON object with keys `engine`, `version`, `gpu`,

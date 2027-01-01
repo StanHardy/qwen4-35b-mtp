@@ -521,6 +521,17 @@ class ServeTest(unittest.TestCase):
         self.assertIn("get it with:  ./rtx-3060/download.sh", r.stderr)
         self.assertNotIn("--uncensored", r.stderr)
 
+    def test_readme_json_key_list_matches_dry_run_output(self):
+        r = self.run_serve("--dry-run", "--json", "--model", self.model.as_posix(),
+                           "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        keys = list(json.loads(r.stdout))
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        match = re.search(r"`--dry-run --json` prints one JSON object with keys (.+?) \(`--json` requires",
+                          readme, re.S)
+        self.assertIsNotNone(match)
+        self.assertEqual(re.findall(r"`([a-z_]+)`", match.group(1)), keys)
+
     def test_dry_run_json_outputs_machine_config(self):
         r = self.run_serve("--dry-run", "--json", "--host", "0.0.0.0",
                            "--model", self.model.as_posix(), "--port", str(self.port))

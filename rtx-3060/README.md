@@ -65,8 +65,9 @@ Both accept `--probe-timeout SECS` for the timeout of each `probe.py` run (defau
   window, KV cache, MTP n-max, batch, MoE cache, fast-prefill values when present, and the MoE cache and
   fast-prefill cache `serve.sh` would size for the free VRAM.
 - `build.sh` clones the branch into `llama.cpp-3060/` and builds `llama-server` for CUDA arch 86, the RTX
-  3060's. `--arch native` builds for the card in the machine, `--dir` puts the clone elsewhere and `--jobs`
-  sets the compile jobs. It needs git, CMake 3.18 or newer, a C++17 compiler (MSVC with the CUDA toolkit on
+  3060's. `--arch native` builds for the card in the machine, `--dir` puts the clone elsewhere, `--jobs`
+  sets the compile jobs, `--repo URL` sets the clone source and `--ref BRANCH|COMMIT` sets the branch or
+  commit to build. It needs git, CMake 3.18 or newer, a C++17 compiler (MSVC with the CUDA toolkit on
   Windows) and the CUDA toolkit 12.4 or newer, and it uses `ccache` automatically when `ccache` is on `PATH`.
   A clone that is already at the wanted commit skips `git fetch` and checkout. On Windows Git Bash, `build.sh`
   applies `msvc-fixes.patch` and builds `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh` finds
@@ -79,9 +80,10 @@ Both accept `--probe-timeout SECS` for the timeout of each `probe.py` run (defau
   (`--no-check` skips the check and the marker). Downloads show a progress line with total size and percent,
   per-chunk percentages, speed and rough time left; `--progress-interval SECS` sets the interval (default 2; 0
   shows only start and finish) and `--quiet`/`-q` hides progress lines and the single-stream curl bar for
-  scripts while errors stay on stderr. If you already have the files from `hf download
-  unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir qwen4`, they work as they are. `--uncensored`
-  gets the uncensored model that `serve.sh` uses by default, see [below](#uncensored).
+  scripts while errors stay on stderr. A dropped connection resumes where it stopped, with retry delays of
+  3, 6, 12 and 24 seconds; each retry reports the saved bytes or chunk. If you already have the files from
+  `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir qwen4`, they work as they are.
+  `--uncensored` gets the uncensored model that `serve.sh` uses by default, see [below](#uncensored).
 - `serve.sh` finds that build on its own, checks the card, the shards and the RAM against
   `rtx-3060/card.conf`, sizes the MoE cache to the VRAM that's free, sends one real request after the start
   and steps the cache down, then the window, if the card runs out of memory. The cache sizes above are for the
@@ -110,8 +112,8 @@ Both accept `--probe-timeout SECS` for the timeout of each `probe.py` run (defau
 - `--stock` runs the same preset with every switch off, and with `LLAMA_SERVER` pointing at a stock
   llama-server it runs stock llama.cpp the same way. `--no-mtp` turns MTP off, and `./rtx-3060/serve.sh
   --help` lists the rest: `--dry-run`, `--dry-run --json`, `--fast-prefill`, `--start-timeout`,
-  `--api-key-file`, `--api-key-env`, `--log-keep`, `--n-max`, `--cache`, `--threads`, `--no-bs`, `--host`,
-  `--port`, `--model`, and extra llama-server flags after `--`.
+  `--api-key-file`, `--api-key-env`, `--log-keep`, `--n-max`, `--cache`, `--threads` (default
+  `min(nproc, 8)`), `--no-bs`, `--host`, `--port`, `--model`, and extra llama-server flags after `--`.
 - `serverctl.py` runs serve.sh in the background: `python3 serverctl.py start [--wait-timeout SECS] [serve.sh
   args...]` detaches it, waits for the serving line and `/health` 200, and prints the pid, URL and log path;
   `status` exits 0 when healthy and 1 when stopped or unhealthy; `stop [--timeout SECS]` stops the whole

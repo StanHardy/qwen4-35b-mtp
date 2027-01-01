@@ -7,10 +7,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import proctree
 import serverctl
 from tests import helpers
 
@@ -27,7 +29,12 @@ def bash_path(path):
 
 
 HELPER = """import http.server
+import os
 import sys
+
+if len(sys.argv) > 2 and sys.argv[2]:
+    with open(sys.argv[2], "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -70,7 +77,7 @@ if [ "$mode" = never ]; then
   sleep 40
   exit 0
 fi
-"${FAKE_PY:?}" "${FAKE_HELPER:?}" "$port" &
+"${FAKE_PY:?}" "${FAKE_HELPER:?}" "$port" "${FAKE_CHILD_PID_FILE:-}" &
 child=$!
 trap 'kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
 echo "serving qwen4-35b-a3b at http://127.0.0.1:$port/v1 (OpenAI compatible), window 32,768"
@@ -161,6 +168,28 @@ class ServerctlTest(unittest.TestCase):
         st2 = self.run_ctl("status")
         self.assertEqual(st2.returncode, 1)
         self.assertIn("stopped", st2.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "Windows process tree")
+    def test_stop_kills_child_process_on_windows(self):
+        child_file = self.root / "child.pid"
+        r, port = self.start(env={"FAKE_CHILD_PID_FILE": str(child_file)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        deadline = time.time() + 5
+        while time.time() < deadline and not (child_file.is_file() and child_file.read_text().strip()):
+            time.sleep(0.05)
+        self.assertTrue(child_file.is_file() and child_file.read_text().strip(),
+                        "child pid was not written")
+        child_pid = int(child_file.read_text().strip())
+
+        def stop_child():
+            if proctree.pid_alive(child_pid):
+                proctree.stop_pid(child_pid, 2)
+
+        self.addCleanup(stop_child)
+        self.assertTrue(proctree.pid_alive(child_pid))
+        stop = self.run_ctl("stop")
+        self.assertEqual(stop.returncode, 0, stop.stdout + stop.stderr)
+        self.assertFalse(proctree.pid_alive(child_pid))
 
     def test_start_refuses_when_already_running(self):
         first, port = self.start()
