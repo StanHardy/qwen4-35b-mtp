@@ -23,6 +23,7 @@ Arguments:
 from dataclasses import dataclass
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -153,21 +154,62 @@ def local_server_candidates(here=None):
     return out
 
 
+def _finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _non_negative_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def validate_timings(timings):
+    """Validate and normalize server timings, raising ValueError with a clear reason."""
+    if not isinstance(timings, dict):
+        raise ValueError("timings must be an object")
+    missing = [key for key in ("predicted_n", "predicted_per_second") if key not in timings]
+    if missing:
+        raise ValueError("missing " + ", ".join(missing))
+    out = dict(timings)
+    if not _non_negative_int(timings["predicted_n"]):
+        raise ValueError("predicted_n must be a non-negative integer")
+    speed = timings["predicted_per_second"]
+    if not _finite_number(speed) or speed <= 0:
+        raise ValueError("predicted_per_second must be a finite number greater than 0")
+    out["predicted_n"] = timings["predicted_n"]
+    out["predicted_per_second"] = float(speed)
+    drafted = timings.get("draft_n", 0)
+    accepted = timings.get("draft_n_accepted", 0)
+    if not _non_negative_int(drafted):
+        raise ValueError("draft_n must be a non-negative integer")
+    if not _non_negative_int(accepted):
+        raise ValueError("draft_n_accepted must be a non-negative integer")
+    if accepted > drafted:
+        raise ValueError("draft_n_accepted cannot be greater than draft_n")
+    out["draft_n"] = drafted
+    out["draft_n_accepted"] = accepted
+    return out
+
+
 def request_timings(url, body):
     """POST a chat request and return the server's timings, or exit with a clear message."""
     try:
         reply = call(url, body)
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="ignore")[:300]
+        try:
+            detail = e.read().decode(errors="ignore")[:300]
+        finally:
+            e.close()
         sys.exit(f"probe.py: the server answered {e.code}: {detail}")
     except (urllib.error.URLError, OSError, ValueError) as e:
         sys.exit(f"probe.py: request to {url} failed: {e}")
     timings = reply.get("timings") if isinstance(reply, dict) else None
     if not isinstance(timings, dict):
         sys.exit("probe.py: the server reply has no timings")
-    missing = [key for key in ("predicted_n", "predicted_per_second") if key not in timings]
-    if missing:
-        sys.exit("probe.py: the server timings are incomplete, missing " + ", ".join(missing))
+    try:
+        normalized = validate_timings(timings)
+    except ValueError as e:
+        sys.exit(f"probe.py: the server timings are invalid: {e}")
+    timings.update(normalized)
     return timings
 
 
@@ -188,7 +230,11 @@ def gpu_name(url):
         except (OSError, subprocess.SubprocessError):
             continue
         # e.g. "  Vulkan0: Generic GPU (driver) (8192 MiB, 8000 MiB free)"
-        names = re.findall(r"^\s*[A-Za-z]+\d+: (.+?) \(\d+ MiB, \d+ MiB free\)\s*$", r.stdout + r.stderr, re.M)
+        # or "  device 0: NVIDIA GeForce RTX 3060 (12288 MiB, 12000 MiB free)"
+        names = re.findall(
+            r"^\s*[A-Za-z][A-Za-z0-9_ ]*?\s*\d*\s*:\s*(.+?)\s*"
+            r"\(\d+\s*MiB,\s*\d+\s*MiB free\)\s*$",
+            r.stdout + r.stderr, re.M)
         if names:
             return names[0]
     return None
@@ -204,6 +250,12 @@ def main():
 
     try:
         props = call(url + "/props", timeout=10)
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode(errors="ignore")[:300]
+        finally:
+            e.close()
+        sys.exit(f"probe.py: the server answered {e.code}: {detail}")
     except (urllib.error.URLError, OSError, ValueError) as e:
         sys.exit(f"probe.py: no llama-server at {url} ({e}). Start one with ./rtx-3060/serve.sh first.")
     build = props.get("build_info", "unknown build") if isinstance(props, dict) else "unknown build"

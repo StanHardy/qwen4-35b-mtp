@@ -156,6 +156,75 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(data["prompt_source"], "prompt")
         self.assertEqual(seen[-1]["messages"], [{"role": "user", "content": "hello"}])
 
+    def test_validate_timings_rejects_bad_types_and_accepts_valid(self):
+        good = {"predicted_n": 10, "predicted_per_second": 42.5,
+                "draft_n": 8, "draft_n_accepted": 5}
+        self.assertEqual(probe.validate_timings(good)["predicted_per_second"], 42.5)
+        for bad in (
+            {"predicted_n": 10, "predicted_per_second": float("nan")},
+            {"predicted_n": 10, "predicted_per_second": True},
+            {"predicted_n": 10, "predicted_per_second": "4.2"},
+            {"predicted_n": -1, "predicted_per_second": 4.2},
+            {"predicted_n": 10, "predicted_per_second": 4.2,
+             "draft_n": 2, "draft_n_accepted": 3},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    probe.validate_timings(bad)
+
+    def test_request_timings_reads_and_closes_http_error(self):
+        fp = io.BytesIO(b"boom")
+        err = urllib.error.HTTPError("http://x", 500, "Server Error", {}, fp)
+        with mock.patch.object(probe, "call", side_effect=err):
+            with self.assertRaises(SystemExit) as cm:
+                probe.request_timings("http://x", {})
+        self.assertIn("the server answered 500: boom", str(cm.exception))
+        self.assertTrue(fp.closed)
+
+    def test_main_rejects_nan_timings_without_json_output(self):
+        def fake_call(url, body=None, timeout=900):
+            if url.endswith("/props"):
+                return {"build_info": "build test"}
+            if body["max_tokens"] == 32:
+                return {"timings": {"predicted_n": 32, "predicted_per_second": 1.0}}
+            return {"timings": {"predicted_n": 10, "predicted_per_second": float("nan")}}
+        out = io.StringIO()
+        with mock.patch.object(probe, "call", side_effect=fake_call), \
+             mock.patch.object(sys, "argv", ["probe.py", "--runs", "1", "--prompt", "hi", "--json"]), \
+             contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as cm:
+                probe.main()
+        self.assertIn("server timings are invalid", str(cm.exception))
+        self.assertNotIn("Traceback", str(cm.exception))
+        self.assertEqual(out.getvalue(), "")
+
+    def test_human_output_reports_draft_acceptance(self):
+        def fake_call(url, body=None, timeout=900):
+            if url.endswith("/props"):
+                return {"build_info": "build test"}
+            if body["max_tokens"] == 32:
+                return {"timings": {"predicted_n": 32, "predicted_per_second": 1.0}}
+            return {"timings": {"predicted_n": 128, "predicted_per_second": 42.5,
+                                "draft_n": 8, "draft_n_accepted": 6}}
+        out = io.StringIO()
+        with mock.patch.object(probe, "call", side_effect=fake_call), \
+             mock.patch.object(probe, "gpu_name", return_value="RTX 3060"), \
+             mock.patch.object(sys, "argv", ["probe.py", "--runs", "1", "--prompt", "hi"]), \
+             contextlib.redirect_stdout(out):
+            probe.main()
+        text = out.getvalue()
+        self.assertIn("run 1   128 tokens, 42.50 tok/s, drafts accepted 6/8 (75%)", text)
+        self.assertIn("median  42.5 tok/s (mean 42.5) over 1 runs, MTP on, 75% of drafts accepted", text)
+
+    def test_gpu_name_parses_device_prefix(self):
+        output = subprocess.CompletedProcess([], 0,
+            "  device 0: NVIDIA GeForce RTX 3060 (12288 MiB, 12000 MiB free)\n", "")
+        with mock.patch.object(probe, "is_local", return_value=True), \
+             mock.patch.object(probe, "local_server_candidates", return_value=["/fake/llama-server"]), \
+             mock.patch.object(probe.subprocess, "run", side_effect=[OSError("no nvidia-smi"), output]):
+            self.assertEqual(probe.gpu_name("http://127.0.0.1:8080"),
+                             "NVIDIA GeForce RTX 3060")
+
     def test_hyphen_value_is_not_help(self):
         o = probe.parse_args(["--prompt", "-h"])
         self.assertEqual(o.prompt, "-h")
