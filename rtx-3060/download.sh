@@ -14,6 +14,14 @@ set -u -o pipefail
 die() { printf 'download.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 gb() { awk -v b="$1" 'BEGIN {printf "%.1f GB", b / 1e9}'; }
+retry_delay() { # FAILED_TRY
+  local n=$1 delay=3
+  while [ "$n" -gt 1 ]; do
+    delay=$((delay * 2))
+    n=$((n - 1))
+  done
+  printf '%s' "$delay"
+}
 if stat -Lc %s / >/dev/null 2>&1; then
   size() { stat -Lc %s "$1" 2>/dev/null || echo 0; }
   mtime() { stat -Lc %Y "$1" 2>/dev/null || true; }
@@ -209,7 +217,7 @@ fetch_chunk() { # FILE SIZE INDEX PARTS (background worker; appends with --range
   local start=$(( total * index / parts ))
   local end=$(( total * (index + 1) / parts - 1 ))
   local expected=$(( end - start + 1 ))
-  local chunk="$file.part.$index" have before try=1
+  local chunk="$file.part.$index" have before try=1 delay
 
   have=$(size "$chunk")
   if [ "$have" -gt "$expected" ]; then
@@ -224,9 +232,16 @@ fetch_chunk() { # FILE SIZE INDEX PARTS (background worker; appends with --range
     have=$(size "$chunk")
     [ "$have" -le "$expected" ] || return 2
     if [ "$have" -lt "$expected" ] && [ "$have" = "$before" ]; then
-      [ "$try" -lt 5 ] || return 1
+      if [ "$try" -ge 5 ]; then
+        printf 'download.sh: %s chunk %s stopped at %s/%s bytes after %s tries\n' \
+          "${file##*/}" "$index" "$have" "$expected" "$try" >&2
+        return 1
+      fi
+      delay=$(retry_delay "$try")
       try=$((try + 1))
-      sleep 3
+      printf 'download.sh: %s chunk %s has no new bytes; retrying in %s s (try %s of 5)\n' \
+        "${file##*/}" "$index" "$delay" "$try" >&2
+      sleep "$delay"
     fi
   done
   [ "$have" = "$expected" ]
@@ -321,13 +336,18 @@ parallel_get() { # FILE SIZE [LABEL]
 }
 
 single_get() { # LABEL FILE SIZE
-  local n try=1
+  local n try=1 delay
   while [ "$(size "$2.part")" != "$3" ]; do   # each try resumes, and a connection that stalls for a minute counts as dropped
     curl -fL -C - --connect-timeout 20 --speed-limit 10000 --speed-time 60 "${SINGLE_PROGRESS[@]}" -o "$2.part" "$URL/${2##*/}" && break
-    [ "$try" -lt 5 ] || die "the download keeps stopping, run the same command again and it picks up from there"
+    if [ "$try" -ge 5 ]; then
+      printf 'download.sh: %s stopped at %s of %s bytes after %s tries\n' \
+        "$1" "$(gb "$(size "$2.part")")" "$(gb "$3")" "$try" >&2
+      die "the download keeps stopping, run the same command again and it picks up from there"
+    fi
+    delay=$(retry_delay "$try")
     try=$((try + 1))
-    say "        connection dropped, picking it up again (try $try of 5)"
-    sleep 3
+    say "        $1 connection dropped at $(gb "$(size "$2.part")") of $(gb "$3"); resuming in ${delay} s (try $try of 5)"
+    sleep "$delay"
   done
   n=$(size "$2.part")
   [ "$n" = "$3" ] || die "$2.part is $n bytes and should be $3: delete it and run this again"
@@ -353,7 +373,7 @@ get() { # LABEL FILE SIZE
   else
     prc=$?
     if [ "$prc" = 2 ]; then
-      die "range download stopped; run again to resume"
+      die "range download stopped; run again to resume (saved chunks are kept)"
     fi
     say "        range download failed, falling back to one connection"
     rm -f "$2.part".[0-9]*

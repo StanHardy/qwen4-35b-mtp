@@ -73,6 +73,16 @@ if [ -n "$write_out" ]; then
   exit 0
 fi
 if [ -n "$out" ]; then
+  if [ -n "${SINGLE_FAIL_TIMES:-}" ]; then
+    n=0
+    [ -f "${SINGLE_FAIL_FILE:-}" ] && n=$(cat "$SINGLE_FAIL_FILE")
+    if [ "$n" -lt "$SINGLE_FAIL_TIMES" ]; then
+      echo $((n + 1)) > "$SINGLE_FAIL_FILE"
+      printf '0123' > "$out"
+      printf 'curl: (18) transfer closed with outstanding read data remaining\n' >&2
+      exit 18
+    fi
+  fi
   printf '%s' "$pattern" > "$out"
   exit 0
 fi
@@ -108,7 +118,10 @@ else
   printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fake 999999999 0 500000000 1% /'
 fi
 """)
-        self.stub("sleep", "#!/bin/sh\nexit 0\n")
+        self.stub("sleep", """#!/bin/sh
+if [ -n "${SLEEP_LOG:-}" ]; then printf '%s\\n' "$*" >> "$SLEEP_LOG"; fi
+exit 0
+""")
         real_ln = shlex.quote(shutil.which("ln") or "ln")
         self.stub("ln", f"""#!/bin/sh
 if [ "${{LN_FAIL:-0}}" = 1 ]; then
@@ -361,6 +374,33 @@ exit 1
         r = self.run_small("--no-check")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.root / TABLE_REL).read_bytes(), b"R" * 16)
+
+    def test_single_stream_retries_with_backoff_and_reports_resume(self):
+        model = self.root / MODEL_REL
+        model.parent.mkdir(parents=True)
+        (model.parent / (model.name + ".part")).write_bytes(b"0123")
+        sleep_log = self.root / "sleeps.log"
+        fail_count = self.root / "fails"
+        r = self.run_small("--no-check", env={
+            "SINGLE_FAIL_TIMES": "2", "SINGLE_FAIL_FILE": str(fail_count),
+            "SLEEP_LOG": str(sleep_log),
+        })
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(model.read_bytes(), PATTERN)
+        self.assertIn("model connection dropped", r.stdout)
+        self.assertIn("try 3 of 5", r.stdout)
+        self.assertEqual(sleep_log.read_text(encoding="utf-8").split(), ["3", "6"])
+
+    def test_parallel_chunk_retry_uses_backoff_and_reports_chunk(self):
+        sleep_log = self.root / "sleeps.log"
+        r = self.run_small("--no-check", env={"RANGE_FAIL": "1", "SLEEP_LOG": str(sleep_log)})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("range download stopped; run again to resume", r.stderr)
+        self.assertIn("chunk 0", r.stderr)
+        self.assertIn("try 5 of 5", r.stderr)
+        words = sleep_log.read_text(encoding="utf-8").split()
+        delays = {int(value) for value in words if value.isdigit()}
+        self.assertEqual(delays, {3, 6, 12, 24})
 
     def test_parallel_transient_failure_keeps_chunks_and_asks_to_resume(self):
         r = self.run_small("--no-check", env={"RANGE_FAIL": "1"})
