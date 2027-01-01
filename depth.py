@@ -38,6 +38,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 N_OUT = 256
@@ -57,6 +58,39 @@ def call(url, body=None, timeout=10800):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data, {"Content-Type": "application/json"})
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _http_error_text(e, url):
+    try:
+        detail = e.read().decode(errors="ignore")[:300]
+    finally:
+        e.close()
+    return f"the server answered {e.code}: {detail}"
+
+
+def post_json(url, body=None, timeout=10800):
+    """POST or GET one JSON response, with a closed response and one-line errors."""
+    try:
+        with call(url, body, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        raise StreamError(_http_error_text(e, url))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise StreamError(f"request to {url} failed: {e}")
+
+
+def tokenize_content(url, content):
+    """Tokenize a prompt chunk and validate the server's token list."""
+    reply = post_json(url + "/tokenize", {"content": content, "add_special": False})
+    if not isinstance(reply, dict):
+        raise StreamError("/tokenize response is not an object")
+    tokens = reply.get("tokens")
+    if not isinstance(tokens, list):
+        raise StreamError("/tokenize response has no list of tokens")
+    for token in tokens:
+        if not isinstance(token, int) or isinstance(token, bool):
+            raise StreamError("/tokenize response tokens must be integers")
+    return tokens
 
 
 def find_corpus(given):
@@ -97,20 +131,31 @@ def git_rev(root):
 
 def corpus_tokens(url, root, need):
     """The first `need` tokens of the tree in a fixed file order, tokenized by the server ~400 KB at a time."""
-    files = [f for p in PATTERNS for f in sorted(glob.glob(os.path.join(root, p)))]
+    seen = set()
+    files = []
+    for pattern in PATTERNS:
+        for path in glob.glob(os.path.join(root, pattern)):
+            if not os.path.isfile(path):
+                continue
+            real = os.path.realpath(path)
+            if real not in seen:
+                seen.add(real)
+                files.append(real)
+    files.sort()
     toks, chunk, size = [], [], 0
     for f in files:
         with open(f, encoding="utf-8", errors="ignore") as fh:
-            part = f"// file: {os.path.relpath(f, root)}\n" + fh.read() + "\n\n"
+            rel = os.path.relpath(f, root).replace(os.sep, "/")
+            part = f"// file: {rel}\n" + fh.read() + "\n\n"
         chunk.append(part)
         size += len(part)
         if size > CHUNK:
-            toks += json.load(call(url + "/tokenize", {"content": "".join(chunk), "add_special": False}))["tokens"]
+            toks += tokenize_content(url, "".join(chunk))
             chunk, size = [], 0
             if len(toks) >= need:
                 return toks
     if chunk:
-        toks += json.load(call(url + "/tokenize", {"content": "".join(chunk), "add_special": False}))["tokens"]
+        toks += tokenize_content(url, "".join(chunk))
     if len(toks) < need:
         sys.exit(f"depth.py: {root} gives {len(toks):,} tokens of prompt, {need:,} needed")
     return toks
@@ -129,12 +174,28 @@ def run(url, depth, toks):
     t0 = time.perf_counter()
     first = last = None
     chunks, final = 0, None
-    with call(url + "/completion", body) as r:
+    try:
+        stream = call(url + "/completion", body)
+    except urllib.error.HTTPError as e:
+        raise StreamError(_http_error_text(e, url + "/completion"))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise StreamError(f"request to {url + '/completion'} failed: {e}")
+    with stream as r:
         for raw in r:
             line = raw.decode(errors="ignore").strip()
-            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+            if not line.startswith("data:"):
                 continue
-            d = json.loads(line[5:].strip())
+            data_text = line[5:].strip()
+            if data_text == "[DONE]":
+                continue
+            try:
+                d = json.loads(data_text)
+            except ValueError:
+                raise StreamError(f"invalid JSON in stream chunk: {data_text[:200]}")
+            if not isinstance(d, dict):
+                raise StreamError(f"stream chunk is not an object: {data_text[:200]}")
+            if "error" in d:
+                raise StreamError(f"server stream error: {d.get('error')}")
             now = time.perf_counter()
             if d.get("content"):
                 first = first or now
@@ -166,10 +227,15 @@ def took(s):
     return f"{s / 60:.1f} min" if s >= 120 else f"{s:.1f} s"
 
 
+def _depth_usage_error():
+    sys.exit("depth.py: depth must be a positive whole number (at least 1), like 131072")
+
+
 def main():
     args, url, depths = sys.argv[1:], "http://127.0.0.1:8080", []
     opts = {"--corpus": None, "--out": None, "--label": None}
     as_json = False
+    seen_url = False
     while args:
         a = args.pop(0)
         if a in ("-h", "--help"):
@@ -178,19 +244,29 @@ def main():
         if a == "--json":
             as_json = True
         elif a in opts:
-            if not args:
+            if not args or not args[0] or args[0].startswith("-"):
                 sys.exit(f"depth.py: {a} needs a value")
             opts[a] = args.pop(0)
-        elif a.startswith("http"):
+        elif "://" in a or a.lower().startswith("http"):
+            parsed = urllib.parse.urlparse(a)
+            if parsed.scheme.lower() not in ("http", "https"):
+                sys.exit("depth.py: URL must start with http:// or https://")
+            if not parsed.hostname:
+                sys.exit("depth.py: URL needs a host")
+            if seen_url:
+                sys.exit("depth.py: give only one URL")
             url = a
-        elif a.replace(",", "").replace("_", "").isdigit():
-            depths.append(int(a.replace(",", "").replace("_", "")))
+            seen_url = True
+        elif (a.replace(",", "").replace("_", "").lstrip("+-").isdigit()
+              or a.isdigit()
+              or (a.startswith("-") and a[1:].isdigit())):
+            if not (a.isascii() and a.isdigit() and a != "0" and not a.startswith("0")):
+                _depth_usage_error()
+            depths.append(int(a))
         else:
             sys.exit(f"depth.py: unknown argument {a} (see --help)")
     if not depths:
         sys.exit("depth.py: give at least one depth in tokens, like: python3 depth.py 131072 (see --help)")
-    if any(d <= 0 for d in depths):
-        sys.exit("depth.py: depths must be at least 1 token, like 131072 (see --help)")
     url, corpus, out, label = url.rstrip("/"), opts["--corpus"], opts["--out"], opts["--label"]
     if out:
         if os.path.isdir(out):
@@ -200,11 +276,15 @@ def main():
             sys.exit(f"depth.py: output folder {parent} doesn't exist")
 
     try:
-        props = json.load(call(url + "/props", timeout=10))
-    except (urllib.error.URLError, OSError) as e:
-        sys.exit(f"depth.py: no llama-server at {url} ({e}). Start one with ./rtx-3060/serve.sh first.")
+        props = post_json(url + "/props", timeout=10)
+    except StreamError as e:
+        sys.exit(f"depth.py: /props response is invalid: {e}. "
+                 f"Start one with ./rtx-3060/serve.sh first.")
+    if not isinstance(props, dict):
+        sys.exit("depth.py: /props response is not an object")
     build = props.get("build_info", "unknown build")
-    n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
+    settings = props.get("default_generation_settings")
+    n_ctx = settings.get("n_ctx") if isinstance(settings, dict) else None
     deepest = max(depths)
     err = window_error(deepest, n_ctx)
     if err:
@@ -215,7 +295,10 @@ def main():
     nl = "" if as_json else "\n"
     if not as_json:
         print(f"server  {url}, llama.cpp {build}" + (f", window {n_ctx:,}" if n_ctx else ""))
-    toks = corpus_tokens(url, root, deepest)
+    try:
+        toks = corpus_tokens(url, root, deepest)
+    except StreamError as e:
+        sys.exit(f"depth.py: {e}")
     if not as_json:
         print(f"prompt  llama.cpp source from {root}" + (f" ({rev})" if rev else "") + f", {len(toks):,} tokens read")
     try:
@@ -225,8 +308,12 @@ def main():
             try:
                 r = run(url, d, toks)
             except urllib.error.HTTPError as e:
-                sys.exit(f"{nl}depth.py: the server answered {e.code}: {e.read().decode(errors='ignore')[:300]}")
-            except (StreamError, urllib.error.URLError, OSError) as e:
+                try:
+                    detail = e.read().decode(errors="ignore")[:300]
+                finally:
+                    e.close()
+                sys.exit(f"{nl}depth.py: the server answered {e.code}: {detail}")
+            except (StreamError, urllib.error.URLError, OSError, ValueError) as e:
                 sys.exit(f"{nl}depth.py: {e}")
             row = dict(r, time=time.strftime("%Y-%m-%d %H:%M:%S %Z"), url=url, build=build, n_ctx=n_ctx,
                        corpus=root, corpus_rev=rev, label=label)

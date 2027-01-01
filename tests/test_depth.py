@@ -195,6 +195,76 @@ class StreamAndCliTest(unittest.TestCase):
         self.assertEqual(len(file_lines), 1)
         self.assertEqual(json.loads(file_lines[0]), row)
 
+    def test_corpus_tokens_deduplicates_overlapping_patterns(self):
+        tree = fake_tree(Path(self.tmp.name), "dedup")
+        for rel, text in (("tools/server/a.cpp", "// a\n"), ("tools/other/b.cpp", "// b\n")):
+            path = tree / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        contents = []
+        def fake_call(url, body=None, timeout=None):
+            contents.append(body["content"])
+            return io.StringIO(json.dumps({"tokens": [1] * 10}))
+        with mock.patch.object(depth, "call", side_effect=fake_call):
+            toks = depth.corpus_tokens("http://x", str(tree), 10)
+        self.assertEqual(toks, [1] * 10)
+        headers = [line for line in "".join(contents).splitlines() if line.startswith("// file: ")]
+        self.assertEqual(headers, ["// file: tools/other/b.cpp", "// file: tools/server/a.cpp"])
+
+    def test_run_rejects_malformed_sse_and_error_chunk(self):
+        for payload, needle in (
+            ([b"data: not-json\n\n"], "not-json"),
+            ([b'data: {"error": "boom"}\n\n'], "boom"),
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(depth.StreamError) as cm:
+                    self.run_depth(payload)
+                self.assertIn(needle, str(cm.exception))
+                self.assertNotIn("Traceback", str(cm.exception))
+
+    def test_props_and_tokenize_bad_payloads_exit_cleanly(self):
+        tree = fake_tree(Path(self.tmp.name), "badjson")
+        (tree / "src").mkdir()
+        (tree / "src" / "x.cpp").write_text("int x;\n", encoding="utf-8")
+        def bad_props(url, body=None, timeout=None):
+            return io.BytesIO(b"[]")
+        def bad_tokens(url, body=None, timeout=None):
+            if url.endswith("/props"):
+                return io.BytesIO(json.dumps({"build_info": "b",
+                    "default_generation_settings": {"n_ctx": 4096}}).encode())
+            return io.BytesIO(json.dumps({"tokens": "nope"}).encode())
+        for fake_call, needle in ((bad_props, "props"), (bad_tokens, "token")):
+            with self.subTest(payload=needle):
+                err = io.StringIO()
+                argv = ["depth.py", "4", "--corpus", str(tree)]
+                with mock.patch.object(depth, "call", side_effect=fake_call), \
+                     mock.patch.object(depth, "git_rev", return_value="rev1"), \
+                     mock.patch.object(sys, "argv", argv), \
+                     contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as cm:
+                        depth.main()
+                message = str(cm.exception)
+                self.assertTrue(message.startswith("depth.py:"), message)
+                self.assertIn(needle, message.lower())
+                self.assertNotIn("Traceback", err.getvalue())
+
+    def test_cli_rejects_bad_urls_options_and_depths(self):
+        for args, needle in (
+            (("1", "--corpus", "--json"), "--corpus needs a value"),
+            (("httpfoo://127.0.0.1:8080", "4"), "http://"),
+            (("http://", "4"), "host"),
+            (("http://127.0.0.1:8080", "http://127.0.0.1:8080", "4"), "one url"),
+            (("01",), "depth"),
+            (("-1",), "depth"),
+            (("١٢",), "depth"),
+        ):
+            with self.subTest(args=args):
+                r = self.cli(*args)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(needle, r.stderr.lower())
+                self.assertNotIn("Traceback", r.stderr)
+
     def test_cli_help_documents_options(self):
         r = self.cli("--help")
         self.assertEqual(r.returncode, 0)
