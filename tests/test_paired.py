@@ -102,9 +102,11 @@ class PairedUnitTest(unittest.TestCase):
         self.assertIn("gain     1.33x (+20.0 tok/s)", text)
         if FAST_PRESET:
             self.assertIn("fast-prefill", text)
-        no_gain = paired.summarize(o, {"median_tok_s": 0.0}, {"median_tok_s": 80.0})
-        self.assertIsNone(no_gain["gain"])
+        no_gain = dict(result, gain=None)
         self.assertIn("gain     n/a", paired.format_text(no_gain))
+        with self.assertRaises(paired.PairedError) as cm:
+            paired.summarize(o, {"median_tok_s": 0.0}, {"median_tok_s": 80.0})
+        self.assertIn("greater than 0", str(cm.exception))
 
     def test_parse_card_markdown_options(self):
         o = paired.parse_args(["--card", "cards/test.md", "--markdown", "--by", "@me",
@@ -128,19 +130,67 @@ class PairedUnitTest(unittest.TestCase):
         cfg = {"n_max": p["nmax"], "ctx": p["ctx"], "kv": p["kv"], "cache_mib": p["cache"],
                "switches": switches, "preset": p["name"], "gpu": "cfg gpu"}
         o = paired.parse_args(["--runs", "2"])
-        result = paired.summarize(o, {"median_tok_s": 0.0, "gpu": ""},
+        result = paired.summarize(o, {"median_tok_s": 60.0, "gpu": ""},
                                   {"median_tok_s": 80.0, "acceptance": 0.8, "gpu": "", "build": "b"})
         details = paired.card_details(o, result, cfg)
         self.assertEqual(details["name"], "RTX 3060 12GB")
-        self.assertIn(f"| RTX 3060 12GB | 0.0 | 80.0 | n/a | {p['nmax']} | 0.80 | @your-handle |", details["markdown"])
+        self.assertIn(f"| RTX 3060 12GB | 60.0 | 80.0 | 1.33x | {p['nmax']} | 0.80 | @your-handle |", details["markdown"])
         self.assertIn("\\* RTX 3060 12GB:", details["markdown"])
+        no_gain = dict(result, gain=None)
+        details = paired.card_details(o, no_gain, cfg)
+        self.assertIn(f"| RTX 3060 12GB | 60.0 | 80.0 | n/a | {p['nmax']} | 0.80 | @your-handle |", details["markdown"])
+        zero = dict(result, baseline={"median_tok_s": 0.0, "gpu": ""})
         with self.assertRaises(paired.PairedError) as cm:
-            paired.card_details(paired.parse_args(["--card", "x.md", "--runs", "2"]), result, cfg)
+            paired.card_details(paired.parse_args(["--card", "x.md", "--runs", "2"]), zero, cfg)
         self.assertIn("greater than 0", str(cm.exception))
         no_acc = paired.summarize(o, {"median_tok_s": 60.0}, {"median_tok_s": 80.0})
         with self.assertRaises(paired.PairedError) as cm:
             paired.card_details(paired.parse_args(["--markdown"]), no_acc, cfg)
         self.assertIn("no draft acceptance", str(cm.exception))
+
+    def test_probe_timeout_parsing_and_finite_speed(self):
+        self.assertEqual(paired.parse_args([]).probe_timeout, 3600)
+        self.assertEqual(paired.parse_args(["--probe-timeout", "7"]).probe_timeout, 7)
+        self.assert_usage_error(["--probe-timeout"], "--probe-timeout needs a value")
+        self.assert_usage_error(["--probe-timeout", "0"], "--probe-timeout must be at least 1")
+        self.assertEqual(paired.finite_speed(60.0, "median"), 60.0)
+        for bad in (True, False, 0, -1.0, float("nan"), float("inf"), "60"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(paired.PairedError):
+                    paired.finite_speed(bad, "median")
+
+    def test_probe_timeout_and_nonfinite_result(self):
+        opts = paired.parse_args(["--probe-timeout", "7", "--runs", "1"])
+        done = subprocess.CompletedProcess([], 0, stdout=json.dumps({"median_tok_s": 60.0}), stderr="")
+        with mock.patch.object(paired.subprocess, "run", return_value=done) as run:
+            self.assertEqual(paired.run_probe(opts)["median_tok_s"], 60.0)
+        self.assertEqual(run.call_args.kwargs["timeout"], 7)
+        for bad in ("NaN", "true", "0", "-1", '"60"'):
+            done = subprocess.CompletedProcess([], 0, stdout='{"median_tok_s": %s}' % bad, stderr="")
+            with mock.patch.object(paired.subprocess, "run", return_value=done):
+                with self.assertRaises(paired.PairedError):
+                    paired.run_probe(opts)
+        with mock.patch.object(paired.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired(["probe.py"], 7)):
+            with self.assertRaises(paired.PairedError) as cm:
+                paired.run_probe(opts)
+        self.assertIn("probe.py timed out after 7 seconds", str(cm.exception))
+
+    def test_cleanup_failure_keeps_primary_error(self):
+        opts = paired.parse_args(["--runs", "1"])
+        proc = mock.Mock(pid=4321)
+        with mock.patch.object(paired.proctree, "start_popen", return_value=proc), \
+             mock.patch.object(paired.proctree, "snapshot_descendants",
+                               return_value={4321}) as snap, \
+             mock.patch.object(paired, "wait_for_serving",
+                               side_effect=paired.PairedError("serve.sh wasn't ready")), \
+             mock.patch.object(paired, "stop_server", return_value=False) as stop:
+            with self.assertRaises(paired.PairedError) as cm:
+                paired.run_arm(opts, mtp=False)
+        self.assertEqual(snap.call_args.args[0], proc.pid)
+        self.assertEqual(stop.call_args.args, (proc, {4321}))
+        self.assertIn("serve.sh wasn't ready", str(cm.exception))
+        self.assertIn("serve.sh did not stop (pid 4321)", str(cm.exception))
 
     def test_hyphen_value_is_not_help(self):
         o = paired.parse_args(["--model", "-h"])
@@ -365,14 +415,36 @@ print(json.dumps(base))
             self.assertNotIn("Traceback", r.stderr)
             self.assertFalse(card.exists())
 
+    def test_preflight_rejects_bad_outputs_before_serving(self):
+        missing = self.root / "missing"
+        cases = (
+            (["--model", " "], "--model needs a value"),
+            (["--json-out", " "], "--json-out needs a value"),
+            (["--by", "bad|name"], "--by must not contain '|' or a newline"),
+            (["--card-name", "bad\nname"], "--card-name must not contain '|' or a newline"),
+            (["--note", "bad|note"], "--note must not contain '|' or a newline"),
+            (["--card", str(missing / "card.md")], "--card folder"),
+            (["--json-out", str(missing / "out.json")], "--json-out folder"),
+        )
+        for args, expected in cases:
+            with self.subTest(args=args):
+                r = self.run_paired(*args)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("paired.py: ", r.stderr)
+                self.assertIn(expected, r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertFalse(self.serve_log.exists())
+                self.assertFalse(self.probe_counter.exists())
+
     def test_card_write_failure_is_clean(self):
         card = self.root / "missing" / "card.md"
         r = self.run_paired("--card", str(card), "--by", "@tester")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("paired.py: can't write", r.stderr)
+        self.assertIn("paired.py: --card folder", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
         self.assertFalse(card.exists())
         self.assertFalse(card.parent.exists())
+        self.assertFalse(self.serve_log.exists())
 
     def test_markdown_output_row_and_footnote(self):
         r = self.run_paired("--markdown", "--card-name", "Test GPU", "--by", "@tester",

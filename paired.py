@@ -22,6 +22,7 @@ Options:
     --fast-prefill    use serve.sh --fast-prefill in both arms (fast-prefill preset: {fast_presets})
     --model PATH      pass PATH to serve.sh --model in both arms
     --timeout SECS    seconds to wait for "serving" after each start (default 1800)
+    --probe-timeout SECS  seconds before probe.py times out (default 3600)
     --json            print one JSON result object to stdout
     --json-out FILE   also write the JSON result to FILE
     --card FILE       write a cards/*.md card for the speed table to FILE
@@ -33,6 +34,7 @@ Options:
 """
 from dataclasses import dataclass
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -68,6 +70,7 @@ class Options:
     fast_prefill: bool = False
     model: object = None
     timeout: int = DEFAULT_TIMEOUT
+    probe_timeout: int = 3600
     json_output: bool = False
     json_out: object = None
     help_requested: bool = False
@@ -106,8 +109,8 @@ def parse_args(argv):
             if value not in PRESETS:
                 usage_error(f"--preset must be one of {', '.join(PRESETS)}, not {value!r}")
             opts.preset = value
-        elif a in ("--port", "--runs", "--timeout", "--model", "--json-out", "--card",
-                   "--by", "--card-name", "--note"):
+        elif a in ("--port", "--runs", "--timeout", "--probe-timeout", "--model", "--json-out",
+                   "--card", "--by", "--card-name", "--note"):
             if not args:
                 usage_error(f"{a} needs a value")
             value = args.pop(0)
@@ -117,9 +120,15 @@ def parse_args(argv):
                 opts.runs = parse_number(a, value, 1)
             elif a == "--timeout":
                 opts.timeout = parse_number(a, value, 1)
+            elif a == "--probe-timeout":
+                opts.probe_timeout = parse_number(a, value, 1)
             elif a == "--model":
+                if not value.strip():
+                    usage_error("--model needs a value")
                 opts.model = value
             elif a == "--json-out":
+                if not value.strip():
+                    usage_error("--json-out needs a value")
                 opts.json_out = value
             elif a == "--card":
                 if not value.strip():
@@ -128,14 +137,20 @@ def parse_args(argv):
             elif a == "--by":
                 if not value.strip():
                     usage_error("--by needs a name")
+                if "|" in value or "\n" in value or "\r" in value:
+                    usage_error("--by must not contain '|' or a newline")
                 opts.by = value
             elif a == "--card-name":
                 if not value.strip():
                     usage_error("--card-name needs a name")
+                if "|" in value or "\n" in value or "\r" in value:
+                    usage_error("--card-name must not contain '|' or a newline")
                 opts.card_name = value
             else:
                 if not value.strip():
                     usage_error("--note needs text")
+                if "|" in value or "\n" in value or "\r" in value:
+                    usage_error("--note must not contain '|' or a newline")
                 opts.note = value
         elif a == "--uncensored":
             opts.uncensored = True
@@ -209,15 +224,25 @@ def wait_for_serving(log_path, proc, timeout):
                       f"--- serve.sh output ---\n{tail(read_log(log_path))}")
 
 
-def stop_server(proc):
+def finite_speed(value, label):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0):
+        raise PairedError(f"{label} must be a finite number greater than 0, got {value!r}")
+    return float(value)
+
+
+def stop_server(proc, known_pids=()):
     """Stop serve.sh and its whole process tree; wait until the log file is free."""
-    return proctree.stop_popen(proc, timeout=8)
+    return proctree.stop_popen(proc, 5, known_pids=known_pids)
 
 
 def run_probe(opts):
     cmd = probe_command(opts)
     try:
-        r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+        r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
+                           timeout=opts.probe_timeout)
+    except subprocess.TimeoutExpired:
+        raise PairedError(f"probe.py timed out after {opts.probe_timeout} seconds")
     except OSError as e:
         raise PairedError(f"can't run probe.py: {e}")
     if r.returncode != 0:
@@ -227,8 +252,14 @@ def run_probe(opts):
         data = json.loads(r.stdout)
     except ValueError as e:
         raise PairedError(f"probe.py did not print one JSON object: {e}")
-    if not isinstance(data, dict) or not isinstance(data.get("median_tok_s"), (int, float)):
+    if not isinstance(data, dict):
         raise PairedError("probe.py JSON has no numeric median_tok_s")
+    finite_speed(data.get("median_tok_s"), "median_tok_s")
+    for key in ("draft_n", "draft_n_accepted"):
+        if key in data:
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise PairedError(f"probe.py JSON {key} must be a non-negative integer, got {value!r}")
     return data
 
 
@@ -237,28 +268,32 @@ def run_arm(opts, mtp):
     with tempfile.TemporaryDirectory() as td:
         log = Path(td) / "serve.log"
         cmd = serve_command(opts, mtp)
-        kwargs = {}
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        else:
-            kwargs["start_new_session"] = True
         with open(log, "wb") as fh:
             try:
-                proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=fh,
-                                        stderr=subprocess.STDOUT, **kwargs)
+                proc = proctree.start_popen(cmd, cwd=str(ROOT), stdout=fh,
+                                            stderr=subprocess.STDOUT)
             except OSError as e:
                 raise PairedError(f"can't start serve.sh: {e}")
+        known = proctree.snapshot_descendants(proc.pid)
+        primary = None
+        data = None
         try:
             wait_for_serving(log, proc, opts.timeout)
             data = run_probe(opts)
-            return data
         except PairedError as e:
             text = read_log(log)
             if text.strip() and "--- serve.sh output ---" not in str(e):
-                raise PairedError(f"{e}\n--- serve.sh output ---\n{tail(text)}")
-            raise
+                e = PairedError(f"{e}\n--- serve.sh output ---\n{tail(text)}")
+            primary = e
         finally:
-            stop_server(proc)
+            if not stop_server(proc, known):
+                message = f"serve.sh did not stop (pid {proc.pid}); stop it manually"
+                if primary is not None:
+                    raise PairedError(f"{primary}; {message}")
+                raise PairedError(message)
+        if primary is not None:
+            raise primary
+        return data
 
 
 def read_config(opts):
@@ -287,8 +322,8 @@ def card_details(opts, result, config):
     """Build the validated card and Markdown text from the result and serve config."""
     baseline = result["baseline"]
     mtp = result["mtp"]
-    base_speed = float(baseline["median_tok_s"])
-    mtp_speed = float(mtp["median_tok_s"])
+    base_speed = finite_speed(baseline.get("median_tok_s"), "baseline median_tok_s")
+    mtp_speed = finite_speed(mtp.get("median_tok_s"), "mtp median_tok_s")
     acc = mtp.get("acceptance")
     if not isinstance(acc, (int, float)) or isinstance(acc, bool):
         raise PairedError("the MTP arm has no draft acceptance, so no card or Markdown row can be made")
@@ -343,8 +378,8 @@ def card_details(opts, result, config):
 
 
 def summarize(opts, baseline, mtp):
-    base_speed = float(baseline["median_tok_s"])
-    mtp_speed = float(mtp["median_tok_s"])
+    base_speed = finite_speed(baseline.get("median_tok_s"), "baseline median_tok_s")
+    mtp_speed = finite_speed(mtp.get("median_tok_s"), "mtp median_tok_s")
     return {
         "preset": opts.preset,
         "port": opts.port,
@@ -387,6 +422,11 @@ def main(argv=None):
     if opts.help_requested:
         print(presets.help_text(__doc__, PRESET_DATA))
         return
+    for flag, value in (("--card", opts.card), ("--json-out", opts.json_out)):
+        if value:
+            parent = Path(value).parent
+            if not parent.is_dir():
+                sys.exit(f"paired.py: {flag} folder {parent} doesn't exist")
     try:
         baseline = run_arm(opts, mtp=False)
         mtp = run_arm(opts, mtp=True)
