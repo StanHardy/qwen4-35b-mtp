@@ -78,7 +78,7 @@ class PresetsTest(unittest.TestCase):
             self.assertEqual(presets.get("wide", data)["draft_ub"], 128)
             self.assertEqual(presets.fast_prefill_names(data), ["tiny"])
             self.assertEqual(presets.fast_prefill_message(data),
-                             "--fast-prefill works only with the tiny preset")
+                             "--fast-prefill works only with the tiny preset in rtx-3060/presets.conf")
 
     def test_fast_prefill_message_for_none_and_many(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -86,7 +86,56 @@ class PresetsTest(unittest.TestCase):
             self.assertIn("isn't available", presets.fast_prefill_message(presets.load_presets(none)))
             many = write_table(tmp, "one 1024 f16 2 0 1000 0 900 4096\ntwo 2048 f16 2 0 1000 0 900 4096\n")
             self.assertEqual(presets.fast_prefill_message(presets.load_presets(many)),
-                             "--fast-prefill works only with these presets: one, two")
+                             "--fast-prefill works only with these presets in rtx-3060/presets.conf: one, two")
+
+    def test_fast_prefill_message_uses_custom_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "other.conf"
+            path.write_text("tiny 4096 f16 2 0 1000 0 900 200\n", encoding="utf-8")
+            data = presets.load_presets(path)
+            self.assertIn("other.conf", presets.fast_prefill_message(data, label="other.conf"))
+            with mock.patch.dict(os.environ, {"QWEN4_PRESETS_FILE": str(path)}):
+                self.assertIn("other.conf", presets.fast_prefill_message(data))
+
+    def test_missing_file_and_bad_values_have_clear_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = run_presets_cli("--file", str(Path(tmp) / "missing.conf"), "--list")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("can't read", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_accepts_boundary_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_table(tmp, "tiny 1 f16 64 0 1000 0 0 0\n"
+                                    "max 2147483647 f16 64 0 1000 0 0 0\n")
+            data = presets.load_presets(path)
+            self.assertEqual((data[0]["ctx"], data[0]["nmax"]), (1, 64))
+            self.assertEqual(data[1]["ctx"], 2147483647)
+
+    def test_rejects_zero_leading_zero_negative_and_unicode_boundaries(self):
+        cases = (
+            ("tiny 0 f16 1 0 1000 0 0 0\n", "ctx must be greater than 0"),
+            ("tiny 1024 f16 0 0 1000 0 0 0\n", "nmax must be greater than 0"),
+            ("tiny 01024 f16 1 0 1000 0 0 0\n", "ctx must be a whole number"),
+            ("tiny 1024 f16 01 0 1000 0 0 0\n", "nmax must be a whole number"),
+            ("tiny -1 f16 1 0 1000 0 0 0\n", "ctx must be a whole number"),
+            ("tiny \u0661\u0660\u0662\u0664 f16 1 0 1000 0 0 0\n", "ctx must be a whole number"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                path = write_table(tmp, text)
+                with self.assertRaises(presets.PresetError) as cm:
+                    presets.load_presets(path)
+                self.assertIn(expected, str(cm.exception))
+
+    def test_file_option_takes_precedence_over_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = write_table(tmp, "envrow 1024 f16 1 0 1000 0 0 0\n", name="env.conf")
+            file_path = write_table(tmp, "filerow 2048 f16 1 0 1000 0 0 0\n", name="file.conf")
+            r = run_presets_cli("--file", str(file_path), "--json",
+                                env={"QWEN4_PRESETS_FILE": str(env_path)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual([p["name"] for p in json.loads(r.stdout)], ["filerow"])
 
     def test_rejects_bad_rows(self):
         cases = [

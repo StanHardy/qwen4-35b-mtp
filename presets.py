@@ -123,13 +123,14 @@ def supports_fast_prefill(name, data=None):
     return get(name, data)["fast_cache"] > 0
 
 
-def fast_prefill_message(data=None):
+def fast_prefill_message(data=None, label=None):
     supported = fast_prefill_names(data)
+    label = presets_label() if label is None else label
     if not supported:
-        return f"--fast-prefill isn't available: no preset in {presets_label()} has a fast-prefill cache"
+        return f"--fast-prefill isn't available: no preset in {label} has a fast-prefill cache"
     if len(supported) == 1:
-        return f"--fast-prefill works only with the {supported[0]} preset"
-    return f"--fast-prefill works only with these presets: {', '.join(supported)}"
+        return f"--fast-prefill works only with the {supported[0]} preset in {label}"
+    return f"--fast-prefill works only with these presets in {label}: {', '.join(supported)}"
 
 
 def load_for_cli(program):
