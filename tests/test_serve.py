@@ -9,20 +9,17 @@ import unittest
 from pathlib import Path
 
 import presets
+from tests import helpers
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVE = ROOT / "rtx-3060" / "serve.sh"
 BASH = shutil.which("bash") or "bash"
-SHARED_PRESETS = presets.load_presets()
-DEFAULT_PRESET = presets.default(SHARED_PRESETS)
-FAST_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] > 0), None)
-SLOW_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] <= 0), None)
-
-
-def env_log_first_line(p):
-    if p["draft_ub"]:
-        return f"# QWEN4_DRAFT_UB={p['draft_ub']} source rtx-3060/env.sh deep"
-    return "# source rtx-3060/env.sh short"
+SHARED_PRESETS = helpers.SHARED_PRESETS
+DEFAULT_PRESET = helpers.DEFAULT_PRESET
+FAST_PRESET = helpers.FAST_PRESET
+SLOW_PRESET = helpers.SLOW_PRESET
+REF_FREE = helpers.CARD_LIMITS["REF_FREE_MIB"]
+env_log_first_line = helpers.env_log_first_line
 
 LLAMA_SERVER_STUB = """#!/bin/sh
 case "${1:-}" in
@@ -65,8 +62,8 @@ exit 1
 """
 
 NVIDIA_SMI_STUB = """#!/bin/sh
-echo "NVIDIA GeForce RTX 3060, 12288, ${STUB_FREE:-11962}"
-"""
+echo "NVIDIA GeForce RTX 3060, 12288, ${STUB_FREE:-%d}"
+""" % REF_FREE
 
 SLEEP_STUB = """#!/bin/sh
 if [ "${STUB_REAL_SLEEP:-0}" = 1 ]; then
@@ -127,6 +124,8 @@ class ServeTest(unittest.TestCase):
         rtx = self.tmp / "custom" / "rtx-3060"
         rtx.mkdir(parents=True, exist_ok=True)
         shutil.copy(SERVE, rtx / "serve.sh")
+        shutil.copy(ROOT / "rtx-3060" / "card.conf", rtx / "card.conf")
+        shutil.copy(ROOT / "rtx-3060" / "moe-cache.sh", rtx / "moe-cache.sh")
         (rtx / "presets.conf").write_text(presets_text, encoding="utf-8")
         return rtx / "serve.sh"
 
@@ -158,8 +157,8 @@ class ServeTest(unittest.TestCase):
     def test_custom_shared_presets_default_and_fast_prefill_batch(self):
         script = self.make_custom_serve(
             "# custom shared table\n"
-            "tiny 4096 f16 2 2048 1000 0 0\n"
-            "fastbig 8192 q4_0 1 2048 900 128 700\n")
+            "tiny 4096 f16 2 2048 1000 0 0 0\n"
+            "fastbig 8192 q4_0 1 2048 900 128 700 1024\n")
         r = self.run_serve_script(script, "--stock", "--dry-run", "--json",
                                   "--model", self.model.as_posix(), "--port", str(self.port))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -179,18 +178,39 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(data["cache_mib"], 700)
         cmd = data["command"]
         self.assertEqual((cmd.count("-b"), cmd.count("-ub")), (1, 1))
-        self.assertEqual(cmd[cmd.index("-b") + 1], str(presets.FAST_PREFILL_BATCH))
-        self.assertEqual(cmd[cmd.index("-ub") + 1], str(presets.FAST_PREFILL_BATCH))
+        self.assertEqual(cmd[cmd.index("-b") + 1], "1024")
+        self.assertEqual(cmd[cmd.index("-ub") + 1], "1024")
 
     def test_custom_shared_presets_reject_malformed_unselected_row(self):
         script = self.make_custom_serve(
-            "tiny 4096 f16 2 2048 1000 0 0\n"
-            "bad 8192 f16 nope 0 1000 0 0\n")
+            "tiny 4096 f16 2 2048 1000 0 0 0\n"
+            "bad 8192 f16 nope 0 1000 0 0 0\n")
         r = self.run_serve_script(script, "tiny", "--dry-run", "--json",
                                   "--model", self.model.as_posix(), "--port", str(self.port))
         self.assertEqual(r.returncode, 1)
         self.assertIn("rtx-3060/presets.conf: line 2:", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+    def test_env_presets_file_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "custom.conf"
+            path.write_text("custom 4096 f16 2 0 1000 0 0 0\n", encoding="utf-8")
+            r = self.run_serve("--stock", "--dry-run", "--json", "--model", self.model.as_posix(),
+                               "--port", str(self.port), env={"QWEN4_PRESETS_FILE": path.as_posix()})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            data = json.loads(r.stdout)
+            self.assertEqual(data["preset"], "custom")
+            self.assertEqual(data["ctx"], 4096)
+            self.assertIn(f"Presets from {path.as_posix()}", self.run_serve(
+                "--help", env={"QWEN4_PRESETS_FILE": path.as_posix()}).stdout)
+
+    def test_env_presets_file_errors_use_its_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "bad.conf"
+            path.write_text("too few\n", encoding="utf-8")
+            r = self.run_serve("--help", env={"QWEN4_PRESETS_FILE": path.as_posix()})
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"{path.as_posix()}: line 1: expected 9 columns", r.stderr)
 
     def test_rejects_bad_option_values(self):
         for flag, value in (("--port", "0"), ("--port", "65536"), ("--n-max", "0"),
@@ -257,10 +277,9 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         p = DEFAULT_PRESET
         expected_mode = "deep" if p["draft_ub"] else "short"
-        expected_switches = (f"QWEN4_DRAFT_UB={p['draft_ub']} source rtx-3060/env.sh deep"
-                             if p["draft_ub"] else "source rtx-3060/env.sh short")
+        expected_switches = helpers.switches(p)
         out = r.stdout
-        for text in ("engine  ", "gpu     NVIDIA GeForce RTX 3060, 11,962 MiB free",
+        for text in ("engine  ", f"gpu     NVIDIA GeForce RTX 3060, {REF_FREE:,} MiB free",
                      f"model   {self.model.as_posix()}", f"preset  {p['name']}",
                      f"window {p['ctx']:,}", f"{p['kv']} cache",
                      f"MTP on (n-max {p['nmax']})", f"cache   {p['cache']:,} MiB MoE cache",
@@ -306,8 +325,8 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"cache   {p['fast_cache']:,} MiB MoE cache", r.stdout)
         self.assertIn(f"--moe-cache-mib {p['fast_cache']}", r.stdout)
-        self.assertIn(f"-b {presets.FAST_PREFILL_BATCH}", r.stdout)
-        self.assertIn(f"-ub {presets.FAST_PREFILL_BATCH}", r.stdout)
+        self.assertIn(f"-b {p['fast_batch']}", r.stdout)
+        self.assertIn(f"-ub {p['fast_batch']}", r.stdout)
         if p["fast_cache"] != p["cache"]:
             self.assertNotIn(f"--moe-cache-mib {p['cache']}", r.stdout)
         self.assertFalse((self.tmp / "starts.log").exists())
@@ -320,12 +339,12 @@ class ServeTest(unittest.TestCase):
         r = self.run_serve(p["name"], "--dry-run", "--fast-prefill", "--model", self.model.as_posix(),
                            "--port", str(self.port), env={"STUB_FREE": "10600"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        # fast base - (11962 - 10600), rounded down to a 64 MiB step
-        expected = max(256, (p["fast_cache"] - (11962 - 10600)) // 64 * 64)
+        # fast base - (REF_FREE - 10600), rounded down to a 64 MiB step
+        expected = max(256, (p["fast_cache"] - (REF_FREE - 10600)) // 64 * 64)
         self.assertIn(f"cache   {expected:,} MiB MoE cache", r.stdout)
         self.assertIn(f"--moe-cache-mib {expected}", r.stdout)
-        self.assertIn(f"-b {presets.FAST_PREFILL_BATCH}", r.stdout)
-        self.assertIn(f"-ub {presets.FAST_PREFILL_BATCH}", r.stdout)
+        self.assertIn(f"-b {p['fast_batch']}", r.stdout)
+        self.assertIn(f"-ub {p['fast_batch']}", r.stdout)
 
     def test_fast_prefill_respects_explicit_cache(self):
         if FAST_PRESET is None:
@@ -334,8 +353,8 @@ class ServeTest(unittest.TestCase):
                            "--model", self.model.as_posix(), "--port", str(self.port))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--moe-cache-mib 4500", r.stdout)
-        self.assertIn(f"-b {presets.FAST_PREFILL_BATCH}", r.stdout)
-        self.assertIn(f"-ub {presets.FAST_PREFILL_BATCH}", r.stdout)
+        self.assertIn(f"-b {FAST_PRESET['fast_batch']}", r.stdout)
+        self.assertIn(f"-ub {FAST_PRESET['fast_batch']}", r.stdout)
 
     def test_fast_prefill_rejected_with_other_presets(self):
         if FAST_PRESET is None or SLOW_PRESET is None:
@@ -383,7 +402,7 @@ class ServeTest(unittest.TestCase):
             "api_key_source", "api_key_path", "api_key_env", "log_dir", "log_keep", "command"})
         self.assertEqual(data["engine"], (self.bin / "llama-server").as_posix())
         self.assertEqual(data["gpu"], "NVIDIA GeForce RTX 3060")
-        self.assertEqual(data["free_vram_mib"], 11962)
+        self.assertEqual(data["free_vram_mib"], REF_FREE)
         self.assertEqual(data["model"], self.model.as_posix())
         self.assertEqual(data["url"], f"http://127.0.0.1:{self.port}")
         p = DEFAULT_PRESET
@@ -398,10 +417,7 @@ class ServeTest(unittest.TestCase):
         self.assertIs(data["stock"], False)
         expected_mode = "deep" if p["draft_ub"] else "short"
         self.assertEqual(data["mode"], f"patched (rtx-3060/env.sh {expected_mode})")
-        if p["draft_ub"]:
-            self.assertEqual(data["switches"], f"QWEN4_DRAFT_UB={p['draft_ub']} source rtx-3060/env.sh deep")
-        else:
-            self.assertEqual(data["switches"], "source rtx-3060/env.sh short")
+        self.assertEqual(data["switches"], helpers.switches(p))
         self.assertTrue(any("serving on 0.0.0.0 without a password" in w for w in data["warnings"]))
         self.assertEqual(data["host"], "0.0.0.0")
         self.assertEqual(data["port"], self.port)

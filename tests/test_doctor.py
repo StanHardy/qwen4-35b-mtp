@@ -1,19 +1,27 @@
 import json
 import os
+import shlex
 import stat
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from tests import helpers
+
 DOCTOR = Path("rtx-3060/doctor.sh").resolve()
+LIMITS = helpers.CARD_LIMITS
 BASH = shutil.which("bash")
+REAL_PYTHON = shlex.quote(Path(sys.executable).as_posix())
 
 GOOD_STUBS = {
     "git": "#!/bin/sh\nexit 0\n",
     "curl": "#!/bin/sh\nexit 0\n",
-    "python3": "#!/bin/sh\necho 'Python 3.11.9'\n",
+    "python3": "#!/bin/sh\n"
+               "if [ \"${1:-}\" = \"--version\" ]; then echo 'Python 3.11.9'; exit 0; fi\n"
+               f"exec {REAL_PYTHON} \"$@\"\n",
     "cmake": "#!/bin/sh\necho 'cmake version 3.28.1'\n",
     "nvcc": "#!/bin/sh\necho 'Cuda compilation tools, release 12.4, V12.4.131'\n",
     "c++": "#!/bin/sh\nexit 0\n",
@@ -57,6 +65,7 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("doctor.sh", r.stdout)
         self.assertIn("--json", r.stdout)
+        self.assertIn("--preset NAME", r.stdout)
         self.assertNotIn("set -u", r.stdout)
         self.assertNotIn("pipefail", r.stdout)
 
@@ -187,7 +196,7 @@ class DoctorTest(unittest.TestCase):
         r = self.run_doctor()
         self.assertEqual(r.returncode, 1)
         self.assertIn("8000 MiB free of 12288 MiB", r.stdout)
-        self.assertIn("presets need about 11,500 MiB", r.stdout)
+        self.assertIn(f"presets need about {LIMITS['WARN_FREE_VRAM_MIB']:,} MiB", r.stdout)
 
     def test_vram_between_9000_and_11500_warns(self):
         self.make_stubs({"nvidia-smi": "#!/bin/sh\necho 'NVIDIA GeForce RTX 3060, 12288, 10600'\n"})
@@ -247,6 +256,137 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("fail  disk:", r.stdout)
         self.assertIn("need about 32 GB", r.stdout)
         self.assertIn("52.6 GB", r.stdout)
+
+    def test_preset_json_ok_and_order(self):
+        self.make_stubs()
+        r = self.run_doctor("--json", "--preset", "32k")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertIs(data["ok"], True)
+        self.assertEqual((data["ok_count"], data["warn_count"], data["note_count"], data["fail_count"]),
+                         (10, 0, 0, 0))
+        self.assertEqual([c["name"] for c in data["checks"]],
+                         ["git", "curl", "python", "cmake", "nvcc", "compiler", "gpu", "ram", "preset", "disk"])
+        preset = next(c for c in data["checks"] if c["name"] == "preset")
+        self.assertEqual(preset["status"], "ok")
+        for text in ("preset 32k: 32,768 window", "f16 KV cache", "MTP n-max 4",
+                     "llama.cpp default batch", "MoE cache 7,424 MiB",
+                     "fast-prefill 4,200 MiB cache with -b/-ub 4,096",
+                     "12,000 MiB free VRAM keeps the MoE cache at 7,424 MiB and the fast-prefill cache at 4,200 MiB"):
+            self.assertIn(text, preset["message"])
+
+    def test_preset_json_warns_with_lower_free_vram(self):
+        self.make_stubs({"nvidia-smi": "#!/bin/sh\necho 'NVIDIA GeForce RTX 3060, 12288, 10600'\n"})
+        r = self.run_doctor("--json", "--preset", "32k")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertIs(data["ok"], True)
+        self.assertEqual((data["warn_count"], data["fail_count"]), (2, 0))
+        preset = next(c for c in data["checks"] if c["name"] == "preset")
+        self.assertEqual(preset["status"], "warn")
+        self.assertIn("10,600 MiB free VRAM makes serve.sh shrink the MoE cache to 6,016 MiB",
+                      preset["message"])
+        self.assertIn("the fast-prefill cache shrinks to 2,816 MiB", preset["message"])
+
+    def test_preset_json_fails_below_vram_minimum(self):
+        self.make_stubs({"nvidia-smi": "#!/bin/sh\necho 'NVIDIA GeForce RTX 3060, 12288, 8000'\n"})
+        r = self.run_doctor("--json", "--preset", "32k")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["fail_count"], 2)
+        preset = next(c for c in data["checks"] if c["name"] == "preset")
+        self.assertEqual(preset["status"], "fail")
+        self.assertIn(f"below the {LIMITS['MIN_FREE_VRAM_MIB']:,} MiB minimum so serve.sh will refuse to start",
+                      preset["message"])
+
+    def test_preset_json_unknown_name_fails(self):
+        self.make_stubs()
+        r = self.run_doctor("--json", "--preset", "nope")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        preset = next(c for c in data["checks"] if c["name"] == "preset")
+        self.assertEqual(preset["status"], "fail")
+        self.assertIn("preset nope: ", preset["message"])
+        self.assertIn("unknown preset nope", preset["message"])
+
+    def test_preset_text_mode_and_ram_warning(self):
+        self.meminfo.write_text("MemAvailable:   16000000 kB\n")
+        self.make_stubs()
+        r = self.run_doctor("--preset", "64k")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("warn  preset 64k:", r.stdout)
+        self.assertIn(f"15,625 MiB RAM available is below the {LIMITS['MIN_RAM_AVAIL_MIB']:,} MiB warning",
+                      r.stdout)
+
+    def test_shared_moe_cache_size_helper(self):
+        r = subprocess.run(
+            [BASH, "-c",
+             'set -eu; . "$1"; . "$2"; printf "%s " "$(moe_cache_size 7424 12000)" '
+             '"$(moe_cache_size 7424 10600)" "$(moe_cache_size 1000 11900)" '
+             '"$(moe_cache_size 500 9000)" "$(moe_cache_size 500 11962)"; '
+             'if moe_cache_shrinks 11962; then printf "bad "; fi; '
+             'if moe_cache_shrinks 11961; then printf "shrink"; fi',
+             "x", str(DOCTOR.parent / "card.conf"), str(DOCTOR.parent / "moe-cache.sh")],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["7424", "6016", "896", "256", "500", "shrink"])
+
+    def test_doctor_preset_cache_sizing_matches_serve_dry_run(self):
+        self.make_stubs({"nvidia-smi": "#!/bin/sh\necho 'NVIDIA GeForce RTX 3060, 12288, 10600'\n"})
+        llama = self.bin / "llama-server"
+        llama.write_text("#!/bin/sh\n"
+                         "case \"${1:-}\" in\n"
+                         "  --help) echo '--spec-type draft-mtp'; echo '--moe-cache-mib N'; exit 0 ;;\n"
+                         "  --version) echo 'version: 1 (build 1, commit abcdef1)'; exit 0 ;;\n"
+                         "esac\nexit 0\n", encoding="utf-8", newline="\n")
+        os.chmod(llama, stat.S_IRWXU)
+        model = self.root / "model.gguf"
+        model.write_bytes(b"")
+        env = dict(os.environ)
+        env["PATH"] = str(self.bin) + os.pathsep + env.get("PATH", "")
+        env["LLAMA_SERVER"] = str(llama)
+        env["QWEN4_LOG_DIR"] = str(self.root / "logs")
+        env.pop("QWEN4_PRESETS_FILE", None)
+        serve = DOCTOR.parent / "serve.sh"
+
+        def serve_cache(*args):
+            r = subprocess.run([BASH, str(serve), *args, "--dry-run", "--json",
+                                "--model", str(model), "--port", "18080"],
+                               capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)["cache_mib"]
+
+        r = self.run_doctor("--json", "--preset", "32k")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        preset = next(c for c in data["checks"] if c["name"] == "preset")
+        base = serve_cache("32k")
+        fast = serve_cache("32k", "--fast-prefill")
+        self.assertEqual((base, fast), (6016, 2816))
+        self.assertIn(f"MoE cache to {base:,} MiB", preset["message"])
+        self.assertIn(f"fast-prefill cache shrinks to {fast:,} MiB", preset["message"])
+
+    def test_preset_needs_a_name(self):
+        self.make_stubs()
+        for args in (("--preset",), ("--preset", "")):
+            with self.subTest(args=args):
+                r = self.run_doctor(*args)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("--preset needs a name", r.stderr)
+
+    def test_preset_uses_env_presets_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "other.conf"
+            path.write_text("other 4096 f16 2 0 1000 0 0 0\n", encoding="utf-8")
+            self.make_stubs()
+            r = self.run_doctor("--json", "--preset", "other",
+                                env={"QWEN4_PRESETS_FILE": path.as_posix()})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        preset = next(c for c in data["checks"] if c["name"] == "preset")
+        self.assertEqual(preset["status"], "ok")
+        self.assertIn("preset other: 4,096 window", preset["message"])
+        self.assertIn("MoE cache 1,000 MiB", preset["message"])
 
 
 if __name__ == "__main__":

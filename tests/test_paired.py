@@ -13,16 +13,16 @@ from unittest import mock
 import paired
 import presets
 import table
+from tests import helpers
 
 ROOT = Path(__file__).resolve().parent.parent
 BASH = shutil.which("bash") or "bash"
-SHARED_PRESETS = presets.load_presets()
-PRESET_NAMES = presets.names(SHARED_PRESETS)
-DEFAULT_PRESET = presets.default(SHARED_PRESETS)
-NON_DEFAULT_PRESET = next((n for n in PRESET_NAMES if n != DEFAULT_PRESET["name"]),
-                          DEFAULT_PRESET["name"])
-FAST_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] > 0), None)
-SLOW_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] <= 0), None)
+SHARED_PRESETS = helpers.SHARED_PRESETS
+PRESET_NAMES = helpers.PRESET_NAMES
+DEFAULT_PRESET = helpers.DEFAULT_PRESET
+NON_DEFAULT_PRESET = helpers.NON_DEFAULT_PRESET
+FAST_PRESET = helpers.FAST_PRESET
+SLOW_PRESET = helpers.SLOW_PRESET
 
 
 class PairedUnitTest(unittest.TestCase):
@@ -121,8 +121,7 @@ class PairedUnitTest(unittest.TestCase):
 
     def test_card_details_markdown_gain_none_and_card_validation(self):
         p = DEFAULT_PRESET
-        switches = (f"QWEN4_DRAFT_UB={p['draft_ub']} source rtx-3060/env.sh deep"
-                    if p["draft_ub"] else "source rtx-3060/env.sh short")
+        switches = helpers.switches(p)
         cfg = {"n_max": p["nmax"], "ctx": p["ctx"], "kv": p["kv"], "cache_mib": p["cache"],
                "switches": switches, "preset": p["name"], "gpu": "cfg gpu"}
         o = paired.parse_args(["--runs", "2"])
@@ -186,11 +185,11 @@ class PairedLifecycleTest(unittest.TestCase):
         shutil.copy(ROOT / "rtx-3060" / "presets.conf", self.root / "rtx-3060" / "presets.conf")
         p = DEFAULT_PRESET
         mode = "deep" if p["draft_ub"] else "short"
-        switches = (f"QWEN4_DRAFT_UB={p['draft_ub']} source rtx-3060/env.sh deep"
-                    if p["draft_ub"] else "source rtx-3060/env.sh short")
+        switches = helpers.switches(p)
         self.default_config = json.dumps({
             "engine": "fake", "version": "build 1, commit abcdef1", "gpu": "Fake GPU",
-            "free_vram_mib": 11962, "model": "/fake/model.gguf", "url": "http://127.0.0.1:8080",
+            "free_vram_mib": helpers.CARD_LIMITS["REF_FREE_MIB"],
+            "model": "/fake/model.gguf", "url": "http://127.0.0.1:8080",
             "preset": p["name"], "ctx": p["ctx"], "kv": p["kv"], "mtp": True,
             "n_max": p["nmax"], "threads": 8, "cache_mib": p["cache"],
             "fast_prefill": False, "stock": False, "mode": f"patched (rtx-3060/env.sh {mode})",
@@ -333,8 +332,7 @@ print(json.dumps(base))
         self.assertEqual(row["card"], "Fake GPU")
         self.assertEqual(row["by"], "@tester")
         p = DEFAULT_PRESET
-        switches = (f"QWEN4_DRAFT_UB={p['draft_ub']} source rtx-3060/env.sh deep"
-                    if p["draft_ub"] else "source rtx-3060/env.sh short")
+        switches = helpers.switches(p)
         for part in ("Fake GPU", f"{p['name']} preset", f"{p['ctx']:,} window",
                      f"{p['kv']} KV cache", f"MTP n-max {p['nmax']}",
                      f"MoE cache {p['cache']:,} MiB", switches,
@@ -402,7 +400,7 @@ print(json.dumps(base))
 
     def test_custom_preset_default_is_used(self):
         (self.root / "rtx-3060" / "presets.conf").write_text(
-            "custom 4096 f16 2 0 1000 0 0\n", encoding="utf-8")
+            "custom 4096 f16 2 0 1000 0 0 0\n", encoding="utf-8")
         r = self.run_paired("--json", "--runs", "2")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
@@ -411,6 +409,19 @@ print(json.dumps(base))
         self.assertEqual(len(calls), 2)
         self.assertIn("custom", calls[0].split())
         self.assertIn("custom", calls[1].split())
+
+    def test_env_presets_file_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "other.conf"
+            path.write_text("other 4096 f16 2 0 1000 0 0 0\n", encoding="utf-8")
+            r = self.run_paired("--json", "--runs", "2", env={"QWEN4_PRESETS_FILE": path.as_posix()})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            data = json.loads(r.stdout)
+            self.assertEqual(data["preset"], "other")
+            calls = self.serve_log.read_text().splitlines()
+            self.assertEqual(len(calls), 2)
+            self.assertIn("other", calls[0].split())
+            self.assertIn("other", calls[1].split())
 
 
 if __name__ == "__main__":

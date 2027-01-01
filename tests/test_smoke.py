@@ -12,15 +12,16 @@ from pathlib import Path
 
 import presets
 import smoke
+from tests import helpers
 
 ROOT = Path(__file__).resolve().parent.parent
 SMOKE = ROOT / "smoke.py"
-SHARED_PRESETS = presets.load_presets()
-PRESET_NAMES = presets.names(SHARED_PRESETS)
-DEFAULT_PRESET = presets.default(SHARED_PRESETS)
-OTHER_PRESET = next((p for p in SHARED_PRESETS if p["name"] != DEFAULT_PRESET["name"]), DEFAULT_PRESET)
-FAST_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] > 0), None)
-SLOW_PRESET = next((p for p in SHARED_PRESETS if p["fast_cache"] <= 0), None)
+SHARED_PRESETS = helpers.SHARED_PRESETS
+PRESET_NAMES = helpers.PRESET_NAMES
+DEFAULT_PRESET = helpers.DEFAULT_PRESET
+OTHER_PRESET = helpers.OTHER_PRESET
+FAST_PRESET = helpers.FAST_PRESET
+SLOW_PRESET = helpers.SLOW_PRESET
 
 FAKE_SERVE_PY = r'''import http.server
 import json
@@ -286,13 +287,27 @@ class SmokeTest(unittest.TestCase):
 
     def test_custom_preset_default_flows_to_serve(self):
         (self.root / "rtx-3060" / "presets.conf").write_text(
-            "custom 4096 f16 2 0 1000 0 0\n", encoding="utf-8")
+            "custom 4096 f16 2 0 1000 0 0 0\n", encoding="utf-8")
         port = free_port()
         r = self.run_smoke("--port", str(port), "--timeout", "10")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("preset  custom, 1 run, median 60.0 tok/s", r.stdout)
         serve_args = json.loads(self.serve_args.read_text(encoding="utf-8"))
         self.assertIn("custom", serve_args)
+        self.assert_dead(self.server_pid())
+        self.assert_clean()
+
+    def test_env_presets_file_override(self):
+        path = self.root / "other.conf"
+        path.write_text("other 4096 f16 2 0 1000 0 0 0\n", encoding="utf-8")
+        port = free_port()
+        r = self.run_smoke("--json", "--port", str(port), "--timeout", "10",
+                           env={"QWEN4_PRESETS_FILE": str(path)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["preset"], "other")
+        serve_args = json.loads(self.serve_args.read_text(encoding="utf-8"))
+        self.assertIn("other", serve_args)
         self.assert_dead(self.server_pid())
         self.assert_clean()
 
