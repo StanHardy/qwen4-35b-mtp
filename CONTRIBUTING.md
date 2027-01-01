@@ -26,9 +26,13 @@ by `serve.sh` and `doctor.sh` lives in `rtx-3060/moe-cache.sh`).
 ## Tests
 
 The unit tests use stubs for the GPU, `llama-server`, `curl` and `nvidia-smi`, so they need no GPU, model
-weights or internet access (the serverctl and smoke tests use small local loopback fake servers). Run them
-with `python3 -m unittest discover -s tests -v`. They cover the scripts and tools, including download progress
-and quiet mode, serve startup feedback, API keys, log retention and `latest.log`, `--dry-run --json`,
-`doctor.sh --json`, paired card/Markdown output, `serverctl.py`, and `smoke.py` with fake servers. The live
-hardware smoke test in `tests/test_smoke.py` is skipped unless `QWEN4_LIVE_SMOKE=1`; run `python3 smoke.py`
-directly for a real model/GPU check, and `python3 paired.py --preset PRESET` to measure a preset.
+weights or internet access (the serverctl and smoke tests use small local loopback fake servers). Run
+`python3 check.py` for all local checks in one step: Python compile, `bash -n`, preset validation, table check
+and the full test suite. `python3 check.py --fast` skips the slow test modules (`test_serve`, `test_download`,
+`test_paired`, `test_smoke`, `test_serverctl`) for a quicker check. You can also run
+`python3 -m unittest discover -s tests -v`. The tests cover the scripts and tools, including download
+progress and quiet mode, serve startup feedback, API keys, log retention and `latest.log`,
+`--dry-run --json`, `doctor.sh --json`, paired card/Markdown output, `serverctl.py`, and `smoke.py` with
+fake servers. The live hardware smoke test in `tests/test_smoke.py` is skipped unless `QWEN4_LIVE_SMOKE=1`;
+run `python3 smoke.py` directly for a real model/GPU check, and `python3 paired.py --preset PRESET` to
+measure a preset.
