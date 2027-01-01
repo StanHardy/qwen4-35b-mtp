@@ -151,10 +151,16 @@ fast_preset_info() {
 show_help() {
   sed -n '2,/^set -u -o pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
   printf '\nPresets from %s (first row is the default):\n' "$PRESETS_LABEL"
-  local i
+  printf '  %-6s %-8s %-5s %-6s %-7s %-10s %s\n' preset window KV n-max batch 'MoE cache' fast-prefill
+  local i batch fast
   for i in "${!PRESET_NAMES[@]}"; do
-    printf '  %-5s %s window, %s cache, MTP n-max %s' "${PRESET_NAMES[$i]}" "$(num "${PRESET_CTX[$i]}")" "${PRESET_KV[$i]}" "${PRESET_NMAX[$i]}"
-    [ "${PRESET_FAST[$i]}" -gt 0 ] && printf ', fast-prefill cache %s MiB, batch %s' "$(num "${PRESET_FAST[$i]}")" "$(num "${PRESET_FBATCH[$i]}")"
+    [ "${PRESET_BATCH[$i]}" = 0 ] && batch=default || batch=${PRESET_BATCH[$i]}
+    if [ "${PRESET_FAST[$i]}" -gt 0 ]; then
+      fast="$(num "${PRESET_FAST[$i]}") MiB, batch $(num "${PRESET_FBATCH[$i]}")"
+    else
+      fast=-
+    fi
+    printf '  %-6s %-8s %-5s %-6s %-7s %-10s %s' "${PRESET_NAMES[$i]}" "$(num "${PRESET_CTX[$i]}")" "${PRESET_KV[$i]}" "${PRESET_NMAX[$i]}" "$batch" "$(num "${PRESET_CACHE[$i]}")" "$fast"
     [ "${PRESET_NAMES[$i]}" = "$DEFAULT_PRESET" ] && printf ' (default)'
     printf '\n'
   done
@@ -316,6 +322,7 @@ esac
 
 # RAM: the experts stay in system memory, pinned. The server takes about 19 GB after the start and up to 28 GB after
 # long prompts (two 32K starts on Dec 23: 22.3 and 27.7 GiB, the 1M preset 25.2 GiB)
+# QWEN4_MEMINFO is a test-only override for the RAM check; users rely on /proc/meminfo.
 MEMINFO=${QWEN4_MEMINFO:-/proc/meminfo}
 MEM_AVAIL=$(ram_available_mib "$MEMINFO")
 case $MEM_AVAIL in ''|*[!0-9]*) MEM_AVAIL='' ;; esac

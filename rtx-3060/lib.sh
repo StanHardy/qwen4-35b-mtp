@@ -27,6 +27,7 @@ version_ge() { # VERSION MIN
 }
 
 ram_available_mib() { # [MEMFILE]
+  # QWEN4_MEMINFO is a test-only override; users rely on /proc/meminfo or the Windows fallback.
   local default_file=${QWEN4_MEMINFO:-/proc/meminfo}
   local mem_file=${1:-$default_file}
   local kib='' out='' readable=0

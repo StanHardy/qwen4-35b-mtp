@@ -294,14 +294,16 @@ class ParserParityTest(unittest.TestCase):
                 if py_ok:
                     self.assertIn("Presets from rtx-3060/presets.conf", r.stdout)
                     for i, p in enumerate(data):
-                        self.assertIn(p["name"], r.stdout)
-                        self.assertIn(f"{p['ctx']:,} window", r.stdout)
-                        self.assertIn(f"{p['kv']} cache", r.stdout)
-                        self.assertIn(f"MTP n-max {p['nmax']}", r.stdout)
-                        if p["fast_cache"] > 0:
-                            self.assertIn(f"fast-prefill cache {p['fast_cache']:,} MiB, batch {p['fast_batch']:,}", r.stdout)
+                        row = next(line for line in r.stdout.splitlines()
+                                   if line.strip().startswith(p["name"] + " "))
+                        self.assertIn(f"{p['ctx']:,}", row)
+                        self.assertIn(p["kv"], row)
+                        self.assertIn(str(p["nmax"]), row)
                         if i == 0:
-                            self.assertRegex(r.stdout, rf"{re.escape(p['name'])}.*\(default\)")
+                            self.assertIn("(default)", row)
+                        if p["fast_cache"] > 0:
+                            self.assertIn(f"{p['fast_cache']:,}", r.stdout)
+                            self.assertIn(f"{p['fast_batch']:,}", r.stdout)
 
     def test_env_override_whitespace_parity(self):
         with mock.patch.dict(os.environ, {"QWEN4_PRESETS_FILE": "   "}):

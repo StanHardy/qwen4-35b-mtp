@@ -1,5 +1,7 @@
 # RTX 3060 Audit Fixes Implementation Plan
 
+> **Status: archived; implemented in earlier commits on `master`; superseded by the 2027-01-01 full-audit [spec](../specs/2027-01-01-rtx3060-full-audit.md) and [plan](2027-01-01-rtx3060-full-audit-plan.md).**
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Bring every tracked file of the RTX 3060 repo to 10/10 by fixing all verified audit findings with tests, and record visual and performance recommendations.
@@ -41,7 +43,7 @@
 - Consumes: nothing from earlier tasks.
 - Produces: `find_corpus(given: str | None) -> str`; returns the real path of a directory containing `ggml/src`. Candidate order: `given`; ancestors of `LLAMA_SERVER` and `shutil.which("llama-server")` up to 5 directory levels above the executable (covers `<tree>/build/bin/Release/llama-server.exe` and `<tree>/build/bin/llama-server`); then `llama.cpp-3060`, `llama.cpp`, `../llama.cpp-3060`, `../llama.cpp` relative to the repo root, then `~/llama.cpp`. Invalid `given` exits with the existing "isn't a llama.cpp source tree" message; no match exits with a message that names `--corpus` and `./rtx-3060/build.sh`.
 
-- [ ] **Step 1: Write the failing test `tests/test_depth.py`**
+- [x] **Step 1: Write the failing test `tests/test_depth.py`**
 
 ```python
 import os
@@ -118,21 +120,21 @@ class FindCorpusTest(unittest.TestCase):
         self.assertIn("--corpus", msg)
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python -m unittest tests.test_depth -v`
 Expected: FAIL. The repo/parent `llama.cpp-3060` tests exit with "no llama.cpp source tree found"; the Windows Release test gets `<tree>/build` instead of `<tree>`.
 
-- [ ] **Step 3: Implement `find_corpus` in `depth.py`**
+- [x] **Step 3: Implement `find_corpus` in `depth.py`**
 
 Keep the `ggml/src` directory check. For each server path (`LLAMA_SERVER`, `shutil.which("llama-server")`), start at `os.path.dirname(os.path.realpath(srv))` and walk up to 5 parent directories, adding each candidate. Add the `llama.cpp-3060` and `llama.cpp` repo and parent candidates, and `~/llama.cpp`. Keep `given` first. Update the docstring to say the tree comes from `--corpus`, the tree that `LLAMA_SERVER` or `llama-server` on `PATH` was built in (including `llama.cpp-3060` and Windows `build/bin/Release/`), or `./llama.cpp-3060`, `./llama.cpp`, `../llama.cpp-3060`, `../llama.cpp`, `~/llama.cpp`. Wrap docstring lines 10 and 12 to match the rest of the file.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python -m unittest tests.test_depth -v`
 Expected: PASS (all 6 tests).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add depth.py tests/__init__.py tests/test_depth.py
@@ -154,7 +156,7 @@ git commit -m "Fix: find the llama.cpp-3060 tree in depth.py" -m "- search llama
 - Produces: `N_OUT = 256`; `class StreamError(RuntimeError)`; `window_error(deepest: int, n_ctx: int | None) -> str | None` returns the window error text when `n_ctx` is truthy and `deepest + N_OUT > n_ctx`, with the hint `go {n_ctx - N_OUT:,} deep at most`, else `None`; `run(url: str, depth: int, toks: list[int]) -> dict` raises `StreamError` when the stream ends without a `stop` chunk or the stop chunk has no `timings` key.
 - CLI contract: depths must be positive whole numbers; `--out` parent directory must exist, checked before contacting the server; `--label` and `--out` are documented in the docstring; `.gitignore` ignores `*.jsonl`.
 
-- [ ] **Step 1: Add failing tests to `tests/test_depth.py`**
+- [x] **Step 1: Add failing tests to `tests/test_depth.py`**
 
 ```python
 import io
@@ -232,12 +234,12 @@ class StreamAndCliTest(unittest.TestCase):
             self.assertIn(flag, r.stdout)
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python -m unittest tests.test_depth -v`
 Expected: FAIL with `AttributeError: module 'depth' has no attribute 'StreamError'` (and `window_error`).
 
-- [ ] **Step 3: Implement the hardening in `depth.py` and `.gitignore`**
+- [x] **Step 3: Implement the hardening in `depth.py` and `.gitignore`**
 
 - In `run`, after the stream loop: if `final is None`, raise `StreamError("stream ended without a stop chunk")`; if `"timings" not in final`, raise `StreamError("the stop chunk has no timings")`.
 - In `main`, catch `(StreamError, urllib.error.URLError, OSError)` around `run` (after the existing `HTTPError` branch) and `sys.exit(f"\ndepth.py: {e}")`.
@@ -247,12 +249,12 @@ Expected: FAIL with `AttributeError: module 'depth' has no attribute 'StreamErro
 - Wrap docstring lines and add a usage example with `--out depth.jsonl --label mtp`; document `--corpus PATH`, `--out FILE`, `--label NAME`.
 - Add `*.jsonl` to `.gitignore`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python -m unittest tests.test_depth -v`
 Expected: PASS. Also run `git check-ignore depth.jsonl`; expected output: `depth.jsonl`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add depth.py tests/test_depth.py .gitignore
@@ -274,7 +276,7 @@ git commit -m "Fix: harden depth.py inputs and server stream handling" -m "- rej
 - Consumes: `env.sh` variables (`LLAMA_KOPT_QSA_LIMIT`, `LLAMA_KOPT_DRAFT_UB`).
 - Produces: `source "$HERE/env.sh" short` / `deep` in `serve.sh`; `env.sh deep` sets `LLAMA_KOPT_QSA_LIMIT=1` and `LLAMA_KOPT_DRAFT_UB=512`, `env.sh short` unsets both; `serve.sh --help` prints comment lines 2-20 only; whole-number option ranges `--n-max 1..64`, `--threads 1..256`, `--port 1..65535`, `--cache 0..65536`; invalid values exit 1 with `serve.sh: <flag> ...`; non-numeric free VRAM exits 1 with `nvidia-smi gave no free VRAM number`; bad shard suffix exits 1 with `can't read the shard count`; OOM regex includes `OutOfDeviceMemory`; OOM retries keep stepping cache down 512 MiB to 256, then window down 16,384 to 16,384, ignore `rc=2` retries, and die only when both floors are reached.
 
-- [ ] **Step 1: Write the failing test `tests/test_serve.py`**
+- [x] **Step 1: Write the failing test `tests/test_serve.py`**
 
 Build a temp `bin/` of executable stubs (use `os.chmod(path, 0o755)`; if Windows drops the bit, run `chmod +x` through `shutil.which("bash")`'s folder):
 
@@ -363,12 +365,12 @@ def test_env_deep_sets_switches(self):
     self.assertEqual(r.stdout, "1|512")
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python -m unittest tests.test_serve -v`
 Expected: FAIL. Help contains `set -u -o pipefail`; bad options reach server checks; `N/A` fails arithmetic; `last` validation crashes; the OOM loop stops after 9 starts; `-- deep` leaks `LLAMA_KOPT_QSA_LIMIT=1`.
 
-- [ ] **Step 3: Implement the fixes in `rtx-3060/serve.sh` and `rtx-3060/env.sh`**
+- [x] **Step 3: Implement the fixes in `rtx-3060/serve.sh` and `rtx-3060/env.sh`**
 
 - Help: change `sed -n '2,22p'` to `sed -n '2,20p'`. Update help lines: `--threads N (default min(nproc, 8))`; env default `LLAMA_SERVER (default ./llama.cpp-3060/build/bin/llama-server, or build/bin/Release/llama-server.exe on Windows)`; describe step-down as "cache steps down 512 MiB (to 256 MiB), then the window 16,384 tokens (to 16,384)". In `env.sh` header, document `source rtx-3060/env.sh short` for the short-chat set and `deep` past 32K.
 - Add an `in_range NAME VALUE MIN MAX` shell helper: non-digit or empty → `die "$NAME takes a whole number, not '$VALUE'"`; outside range → `die "$NAME must be $MIN to $MAX, not $VALUE"`. Call it after defaults: `in_range --n-max "$NMAX" 1 64`; `in_range --port "$PORT" 1 65535`; `in_range --threads "$THREADS" 1 256`; `in_range --cache "${CACHE:-0}" 0 65536`. Remove the old combined non-digit check.
@@ -380,12 +382,12 @@ Expected: FAIL. Help contains `set -u -o pipefail`; bad options reach server che
 - Replace the fixed 9-step loop with a `while :;` loop. On `rc=2`, `continue` without stepping. On `rc=1` (OOM): if `CACHE > 256`, subtract 512 and clamp at 256; else if `CTX > 16384`, subtract 16,384; else `die "still out of GPU memory: free some VRAM (nvidia-smi shows what holds it) or pick a smaller preset"`. Keep the 2-second sleep after each step.
 - Health wait: record `local t0=$SECONDS` in `try()` and loop `while [ $((SECONDS - t0)) -lt 1800 ]`; if the process is still alive and `/health` fails after the loop, die with the same "no /health after 30 minutes, see $LOG" message.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python -m unittest tests.test_serve -v && bash -n rtx-3060/serve.sh rtx-3060/env.sh`
 Expected: PASS (all 9 tests) and no syntax errors.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add rtx-3060/serve.sh rtx-3060/env.sh tests/test_serve.py
@@ -408,7 +410,7 @@ git commit -m "Fix: harden serve.sh help, env sourcing, validation and OOM retri
 - Consumes: nothing from earlier tasks.
 - Produces: `parse_args(argv: list[str]) -> tuple[str, int]` (default URL `http://127.0.0.1:8080`, default runs `3`; exits with a message for missing/bad `--runs`, unknown `-` options, non-http(s) URLs, or more than one URL); `is_local(url: str) -> bool`; `local_server_candidates(here: str | None = None) -> list[str]` (existing files only, in order: `LLAMA_SERVER`, `which("llama-server")`, fork `llama.cpp-3060` `build/bin/llama-server`, `build/bin/Release/llama-server.exe`, `build/bin/llama-server.exe`, then stock `llama.cpp` equivalents); `request_timings(url: str, body: dict) -> dict` returns `reply["timings"]` or exits with `the server answered <code>: <body>`, `request to <url> failed: <error>`, or `the server reply has no timings`.
 
-- [ ] **Step 1: Write the failing test `tests/test_probe.py`**
+- [x] **Step 1: Write the failing test `tests/test_probe.py`**
 
 ```python
 import io
@@ -490,24 +492,24 @@ class ProbeTest(unittest.TestCase):
         self.assertIn("Usage:", r.stdout)
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python -m unittest tests.test_probe -v`
 Expected: FAIL with `AttributeError: module 'probe' has no attribute 'parse_args'`.
 
-- [ ] **Step 3: Implement in `probe.py`**
+- [x] **Step 3: Implement in `probe.py`**
 
 - Add `parse_args`, `is_local`, `local_server_candidates`, `request_timings` with the interfaces above. `is_local` uses `urllib.parse.urlparse(url).hostname` and accepts `127.0.0.1`, `localhost`, `::1`, or a host starting with `127.`.
 - In `main`, handle `-h`/`--help` in `sys.argv[1:]` before parsing, then `url, runs = parse_args(sys.argv[1:])`. Use `request_timings(url, dict(body, max_tokens=32))` for warmup and `request_timings(url, body)` for each run.
 - Rewrite `gpu_name` to check `is_local(url)` and loop over `local_server_candidates()`.
 - Docstring: say "the request behind the speed table (the is_prime chat, greedy, 512 tokens out)" instead of "every number in the README"; wrap the long line; keep the Usage lines.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python -m unittest tests.test_probe -v`
 Expected: PASS (all 7 tests).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add probe.py tests/test_probe.py
@@ -529,7 +531,7 @@ git commit -m "Fix: validate probe.py arguments and server errors" -m "- parse -
 - Consumes: nothing from earlier tasks.
 - Produces: `KEYS = ("card", "baseline", "mtp", "n-max", "acceptance", "by")`; `load(path: pathlib.Path) -> dict` rejects `build` as an unknown key; `table(rows) -> str` always returns one table (no patched section); `main(argv: list[str] | None = None) -> None` accepts `[]` or `["--check"]`, uses module globals `ROOT` and `README`, and exits with a message (nonzero) for: no cards (`cards/: no card files found`), missing README (`README.md not found`), missing markers, inverted markers (`README.md needs speed-table:start before speed-table:end`), or stale table in `--check` (`README.md: speed table is out of date, run python3 table.py`). `--check` prints `<n> card(s), all good` on success; write mode writes through a temp file in `ROOT` and `os.replace`, then prints `README.md: <n> card(s)`.
 
-- [ ] **Step 1: Write the failing test `tests/test_table.py`**
+- [x] **Step 1: Write the failing test `tests/test_table.py`**
 
 ```python
 import contextlib
@@ -653,12 +655,12 @@ class TableTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["README.md", "cards"])
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python -m unittest tests.test_table -v`
 Expected: FAIL. `table.main` reads the real README, stale/missing/inverted cases do not exit cleanly, zero cards pass, and `build` is still accepted.
 
-- [ ] **Step 3: Implement in `table.py`, `cards/rtx-3060.md`, `CONTRIBUTING.md`**
+- [x] **Step 3: Implement in `table.py`, `cards/rtx-3060.md`, `CONTRIBUTING.md`**
 
 - Remove `"build"` from `KEYS` and its validation; delete the `build` field from `cards/rtx-3060.md`; remove the stock/patched split from `main` and the "On a patched llama.cpp" section from `table`.
 - Add `main(argv=None)` and set `argv = sys.argv[1:] if argv is None else argv`. Reject other args as before.
@@ -667,12 +669,12 @@ Expected: FAIL. `table.main` reads the real README, stale/missing/inverted cases
 - Write mode: write the new contents to a temp file in `ROOT` (`tempfile.NamedTemporaryFile(..., dir=ROOT, delete=False, encoding="utf-8")`), close it, then `os.replace(tmp, README)`; remove the temp on failure.
 - Update `CONTRIBUTING.md`: `--check` "checks the cards and that README.md's speed table is up to date".
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python -m unittest tests.test_table -v && python table.py --check`
 Expected: PASS (all 10 tests), then `1 card, all good`. Confirm `git diff --stat README.md` shows no change after `python table.py` (run `python table.py` once; the regenerated table is identical).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add table.py cards/rtx-3060.md CONTRIBUTING.md tests/test_table.py
@@ -695,7 +697,7 @@ git commit -m "Fix: make table.py --check verify README and drop dead build key"
 - Consumes: `rtx-3060/draft_vocab.txt` (58,765 lines before Task 9; first 32,768 ids are used).
 - Produces: CLI `strata_vocab.py [-h] [OUT.bin]`; `-h`/`--help` prints the docstring and exits 0 without writing; 0 or 1 positional output path (default next to the script); errors exit 1 with `strata_vocab.py: ...` (`can't read ...`, `draft_vocab.txt has a bad token id: '<tok>'`, `can't write ...`); usage errors exit 2 with `<message> (see --help)`; valid output keeps the same bytes/SHA-256.
 
-- [ ] **Step 1: Write the failing test `tests/test_strata_vocab.py`**
+- [x] **Step 1: Write the failing test `tests/test_strata_vocab.py`**
 
 ```python
 import hashlib
@@ -772,24 +774,24 @@ class StrataVocabTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), SHA)
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python -m unittest tests.test_strata_vocab -v`
 Expected: FAIL. `--help` creates a file, extra args are ignored, and missing/bad inputs end in tracebacks.
 
-- [ ] **Step 3: Implement in `rtx-3060/strata_vocab.py`**
+- [x] **Step 3: Implement in `rtx-3060/strata_vocab.py`**
 
 - Update the docstring to include a `Usage:` block (`strata_vocab.py [-h] [OUT.bin]`) and describe the default output.
 - Parse `sys.argv[1:]` before opening any file: `-h`/`--help` prints the docstring and exits 0; any other `-` arg → usage error exit 2 `unknown argument <arg>`; more than one positional → exit 2 `give at most one output path`; keep 0/1 positional.
 - Wrap the source read in `try/except OSError` → `sys.exit(f"strata_vocab.py: can't read {src}: {e}")`. Wrap `int(tok)` in `try/except ValueError` → `sys.exit(f"strata_vocab.py: draft_vocab.txt has a bad token id: {tok!r}")`. Keep skipping duplicates and ids outside `0 <= v < n_vocab`.
 - Wrap the output write in `try/except OSError` → `sys.exit(f"strata_vocab.py: can't write {out}: {e}")`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python -m unittest tests.test_strata_vocab -v`
 Expected: PASS (all 6 tests).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add rtx-3060/strata_vocab.py tests/test_strata_vocab.py
@@ -810,7 +812,7 @@ git commit -m "Fix: make strata_vocab.py CLI safe and its errors clean" -m "- ha
 - Consumes: nothing from earlier tasks.
 - Produces: `--jobs` must be a whole number ≥ 1 (`--jobs 0` and non-digits exit 1 with `build.sh: --jobs takes a whole number of at least 1`); a clone with local changes is accepted only when reverse-applying `msvc-fixes.patch` leaves `git status --porcelain --untracked-files=no` empty, otherwise exit 1 with `build.sh: <dir> has local changes, commit or stash them first`; the final `next` hint prints `./rtx-3060/download.sh` (no raw `hf download` line).
 
-- [ ] **Step 1: Write the failing test `tests/test_build.py`**
+- [x] **Step 1: Write the failing test `tests/test_build.py`**
 
 ```python
 import os
@@ -899,23 +901,23 @@ exit 0
         self.assertNotIn("hf download", text)
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python -m unittest tests.test_build -v`
 Expected: FAIL. `--jobs 0` continues past the guard, and the hint still has `hf download`.
 
-- [ ] **Step 3: Implement in `rtx-3060/build.sh`**
+- [x] **Step 3: Implement in `rtx-3060/build.sh`**
 
 - Replace the jobs digit check with: reject anything non-digit or `0` using the message `--jobs takes a whole number of at least 1`.
 - In the existing-clone block: if `git status --porcelain --untracked-files=no` is non-empty, reverse-apply the MSVC patch only when `USE_PATCH=1` and `git apply -R --check "$PATCH"` succeeds; after reverse-applying, re-check that status is empty, else `die "$DIR has local changes, commit or stash them first"`. If the patch cannot be reversed, die with the same message.
 - Change the final hint lines to print `next    ./rtx-3060/download.sh` and `        ./rtx-3060/serve.sh`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python -m unittest tests.test_build -v && bash -n rtx-3060/build.sh`
 Expected: PASS (all 4 tests) and no syntax errors.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add rtx-3060/build.sh tests/test_build.py
@@ -936,7 +938,7 @@ git commit -m "Fix: harden build.sh options and dirty-clone guard" -m "- reject 
 - Consumes: nothing from earlier tasks.
 - Produces: `size()` tries GNU `stat -Lc %s`, then BSD `stat -Lf %z`, then `wc -c`, returning 0 for a missing file; `sha256` accepts `sha256sum` or `shasum -a 256`; a missing `sha256sum` message names both; table sharing only succeeds with a hardlink (`ln -L` plus `[ "$TABLE" -ef "$OTHER" ]`) and never creates a symlink; a `.part` file larger than its expected size exits 1 with `... is <n> bytes and should be <size>: delete it and run this again` before any curl; `df` output that is not a number exits 1 with `can't read the free space at <OUT> (df failed)`.
 
-- [ ] **Step 1: Write the failing test `tests/test_download.py`**
+- [x] **Step 1: Write the failing test `tests/test_download.py`**
 
 Use a small copy of the script so tests need only 16-byte files:
 
@@ -1024,12 +1026,12 @@ def test_hardlink_failure_never_symlinks(self):
 
 The hardlink-failure test passes `LN_FAIL=1`; the `ln` stub logs each invocation's argument line to `$LN_LOG` before failing.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python -m unittest tests.test_download -v`
 Expected: FAIL. The oversized part is not rejected, bad `df` triggers arithmetic errors, hardlink failure falls back to `ln -s` (so `-s` appears in `ln.log`).
 
-- [ ] **Step 3: Implement in `rtx-3060/download.sh`**
+- [x] **Step 3: Implement in `rtx-3060/download.sh`**
 
 - `size()`: try GNU `stat -Lc %s "$1" 2>/dev/null`; if unsupported, try BSD `stat -Lf %z "$1" 2>/dev/null`; else `wc -c < "$1" 2>/dev/null | tr -d ' '`; return 0 when the file is missing. Detect support once near the top to avoid repeated failures.
 - SHA check: accept `sha256sum` or `shasum -a 256`; update the missing-tool error to `needs sha256sum or shasum (or skip the check with --no-check)`; use a `sha()` helper in the check loop.
@@ -1039,12 +1041,12 @@ Expected: FAIL. The oversized part is not rejected, bad `df` triggers arithmetic
   so a failed hardlink leaves `$TABLE` absent and the normal download path runs.
 - In `get()`, before the retry loop: if `$2.part` exists and `$(size "$2.part")` is greater than `$3`, `die "$2.part is $(size "$2.part") bytes and should be $3: delete it and run this again"`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python -m unittest tests.test_download -v && bash -n rtx-3060/download.sh`
 Expected: PASS (all 7 tests) and no syntax errors.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add rtx-3060/download.sh tests/test_download.py
@@ -1066,7 +1068,7 @@ git commit -m "Fix: harden download.sh disk, share and resume handling" -m "- re
 - Consumes: `rtx-3060/strata_vocab.py` from Task 6.
 - Produces: `rtx-3060/draft_vocab.txt` has exactly 32,768 lines (one id per line, unique, `0 <= id < 248320`); `strata_vocab.py` output SHA-256 stays `9dbc21f91b07a11a20d0475bbfea98f2c9362d6ea1c51e6e85154f10eb200634`; `env.sh` and `rtx-3060/README.md` describe the list as the 32,768 token ids in `draft_vocab.txt` (the first 33 are control ids).
 
-- [ ] **Step 1: Write the failing test `tests/test_vocab.py`**
+- [x] **Step 1: Write the failing test `tests/test_vocab.py`**
 
 ```python
 import hashlib
@@ -1099,23 +1101,23 @@ class VocabTest(unittest.TestCase):
             self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), SHA)
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python -m unittest tests.test_vocab -v`
 Expected: FAIL. `draft_vocab.txt` has 58,765 lines; the hash test may already pass.
 
-- [ ] **Step 3: Trim the file and update the wording**
+- [x] **Step 3: Trim the file and update the wording**
 
 - Truncate `rtx-3060/draft_vocab.txt` to its first 32,768 lines without changing the order or values (for example `head -n 32768 rtx-3060/draft_vocab.txt > rtx-3060/draft_vocab.txt.tmp && mv rtx-3060/draft_vocab.txt.tmp rtx-3060/draft_vocab.txt`; keep CRLF if the file uses it, so use `head -n 32768` on the raw bytes).
 - `rtx-3060/env.sh:14`: replace "the 32,768 most frequent tokens" with "the 32,768 token ids in draft_vocab.txt (the first 33 are control ids, then the most frequent text tokens)".
 - `rtx-3060/README.md:119` and `:143`: describe the list as "the 32,768 token ids in `draft_vocab.txt` (the first 33 are control ids)" instead of "32,768 most frequent tokens" / "32,768 tokens".
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python -m unittest tests.test_vocab -v && grep -n "most frequent tokens" rtx-3060/README.md rtx-3060/env.sh; echo "grep exit: $?"`
 Expected: PASS (2 tests); grep finds no match (exit 1) because both phrases were reworded.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add rtx-3060/draft_vocab.txt rtx-3060/env.sh rtx-3060/README.md tests/test_vocab.py
@@ -1135,13 +1137,13 @@ git commit -m "Fix: trim draft_vocab.txt to the 32,768 ids in use" -m "- drop th
 - Consumes: behavior from Tasks 1-9 (accurate option names, Windows build path, requirements).
 - Produces: no code interfaces; docs only.
 
-- [ ] **Step 1: Edit `rtx-3060/README.md`**
+- [x] **Step 1: Edit `rtx-3060/README.md`**
 
 - Line 136: change `by the same margin, The run also skips` to `by the same margin. The run also skips`.
 - In the `build.sh` bullet (around line 49), add: "It also needs CMake 3.18 or newer and a C++17 compiler (MSVC with the CUDA toolkit on Windows). On Windows Git Bash, `build.sh` applies `msvc-fixes.patch` and builds `llama.cpp-3060/build/bin/Release/llama-server.exe`; `serve.sh` finds it."
 - In the log-shorthand bullet (around line 53), change the parenthetical to: "(the first two lines of the log: `source rtx-3060/env.sh short`, or `QWEN4_DRAFT_UB=<ubatch> source rtx-3060/env.sh deep` past 32K, and the full llama-server command)".
 
-- [ ] **Step 2: Edit `README.md`**
+- [x] **Step 2: Edit `README.md`**
 
 - Add a `## Requirements` section right before `## Run it` with a `> [!IMPORTANT]` block:
   - **GPU:** NVIDIA RTX 3060 12 GB (tested); the presets expect about 11.5 GiB free VRAM. A monitor on the card reduces free VRAM and `serve.sh` shrinks the MoE cache to match.
@@ -1152,16 +1154,16 @@ git commit -m "Fix: trim draft_vocab.txt to the 32,768 ids in use" -m "- drop th
 - Add a sentence immediately before `<!-- speed-table:start -->`: "The row below is the published stock llama.cpp baseline (68.3 / 108.1 tok/s). The patched branch's 77.5 / 170.5 tok/s above is a separate measurement, not a row in this table."
 - Remove the duplicate four-row preset table from root README (keep the table in `rtx-3060/README.md` as the single docs copy); replace it with: "The four presets (`32k` default, `256k`, `512k`, `1m`) and their window, KV cache, MTP n-max and MoE cache sizes are in [rtx-3060/README.md](rtx-3060/README.md#run-it)."
 
-- [ ] **Step 3: Verify the docs**
+- [x] **Step 3: Verify the docs**
 
 Run: `git diff --check && ! grep -n "margin, The" rtx-3060/README.md && grep -n "CMake 3.18" README.md rtx-3060/README.md && grep -n "msvc-fixes.patch" README.md rtx-3060/README.md && [ "$(grep -c '^| preset |' README.md)" = 0 ] && [ "$(grep -c '^| preset |' rtx-3060/README.md)" = 1 ] && python table.py --check`
 Expected: `git diff --check` prints nothing; the typo grep finds nothing; both READMEs show CMake 3.18 and `msvc-fixes.patch`; only `rtx-3060/README.md` has the preset table; `table.py --check` prints `1 card, all good`.
 
-- [ ] **Step 4: Read the changed sections once**
+- [x] **Step 4: Read the changed sections once**
 
 Read the new Requirements section, the sentence before the speed table, and the edited bullets in `rtx-3060/README.md`. Check that all values match `rtx-3060/serve.sh` (`REF_FREE=11962`, warning at `MEM_AVAIL < 28000`) and the existing model sizes in `rtx-3060/README.md`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add README.md rtx-3060/README.md

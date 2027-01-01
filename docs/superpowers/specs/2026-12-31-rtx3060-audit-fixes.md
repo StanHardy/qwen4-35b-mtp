@@ -1,5 +1,7 @@
 # RTX 3060 Repo Audit and 10/10 Hardening Spec
 
+> **Status: archived; implemented in earlier commits on `master`; superseded by the 2027-01-01 full-audit [spec](2027-01-01-rtx3060-full-audit.md) and [plan](../plans/2027-01-01-rtx3060-full-audit-plan.md).**
+
 **Date:** 2026-12-31
 **Repo:** `qwen4-35b-mtp` at commit `db9d35c` (working tree clean before this audit)
 **Target:** Spec, Design, Correctness and Quality at 10/10, with no regression in measured numbers or supported workflows.
@@ -151,4 +153,4 @@ Python tools, vocabulary and Strata data, and performance/visual review. Every f
 4. `strata_vocab.py` output from the trimmed `draft_vocab.txt` still has SHA-256
    `9dbc21f91b07a11a20d0475bbfea98f2c9362d6ea1c51e6e85154f10eb200634`.
 5. READMEs state the real requirements and Windows/MSVC path, and contain no known typo or stale behavior claim.
-6. Commits use `Fix:` / `Docs:` / `Feat:` with bullet bodies and no AI attribution footer. Nothing is pushed.
+6. Commits use `Fix:` / `Docs:` / `Feat:` with bullet bodies and no AI attribution footer. Nothing was pushed during that audit pass.

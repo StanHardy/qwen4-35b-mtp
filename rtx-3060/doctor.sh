@@ -234,7 +234,8 @@ else
   fi
 fi
 
-# System RAM: shared MemAvailable/PowerShell/WMIC helper
+# System RAM: shared MemAvailable/PowerShell/WMIC helper.
+# QWEN4_DOCTOR_MEMINFO is a test-only override for the RAM check; users rely on /proc/meminfo.
 MEMINFO=${QWEN4_DOCTOR_MEMINFO:-/proc/meminfo}
 MEM_READ=0
 [ -r "$MEMINFO" ] && MEM_READ=1

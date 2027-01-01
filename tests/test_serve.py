@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -150,6 +151,14 @@ class ServeTest(unittest.TestCase):
             self.assertIn(flag, r.stdout)
         for name in presets.names(SHARED_PRESETS):
             self.assertIn(name, r.stdout)
+
+    def test_help_has_aligned_preset_columns(self):
+        r = self.run_serve("--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"preset\s+window\s+KV\s+n-max\s+batch\s+MoE cache\s+fast-prefill")
+        p = DEFAULT_PRESET
+        self.assertRegex(r.stdout,
+                         rf"(?m)^\s*{re.escape(p['name'])}\s+{p['ctx']:,}\s+{re.escape(p['kv'])}\b")
 
     def test_empty_shared_presets_exits_cleanly(self):
         script = self.make_custom_serve("# no rows\n\n")

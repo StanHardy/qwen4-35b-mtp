@@ -2,6 +2,7 @@ import contextlib
 import io
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -87,6 +88,37 @@ class TableTest(unittest.TestCase):
         rows = [table.load(self.root / "cards" / "test.md")]
         self.readme.write_text(readme_for(table.table(rows)), encoding="utf-8")
         self.write_synced_presets()
+
+    def test_repo_docs_and_gitignore_are_current(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        rtx_readme = (ROOT / "rtx-3060" / "README.md").read_text(encoding="utf-8")
+        docs = readme + "\n" + rtx_readme
+        self.assertIn("free_vram_mib", readme)
+        self.assertNotIn("cache, flags", readme)
+        for text in ("--probe-timeout", "Python 3.7+"):
+            self.assertIn(text, docs)
+        contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertIn("--preset PRESET", contributing)
+        self.assertIn("QWEN4_PRESETS_FILE", contributing)
+        r = subprocess.run([sys.executable, str(ROOT / "table.py"), "--check"], cwd=str(ROOT),
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        if shutil.which("git") and (ROOT / ".git").exists():
+            for name in ("paired.json", "model.part", "model.part.0", "model.gguf.verified"):
+                g = subprocess.run(["git", "check-ignore", "-q", name], cwd=str(ROOT))
+                self.assertEqual(g.returncode, 0, name)
+
+    def test_check_accepts_placeholder_and_rejects_stale_contributing_preset(self):
+        self.write_synced_readme()
+        contributing = self.root / "CONTRIBUTING.md"
+        contributing.write_text("Run ./rtx-3060/serve.sh --preset PRESET\n", encoding="utf-8")
+        code, _, err = self.call_main(["--check"])
+        self.assertEqual(code, 0, err)
+        contributing.write_text("Run ./rtx-3060/serve.sh --preset stale\n", encoding="utf-8")
+        code, _, err = self.call_main(["--check"])
+        self.assertEqual(code, 1)
+        self.assertIn("CONTRIBUTING.md", err)
+        self.assertIn("stale", err)
 
     def test_check_ok(self):
         self.write_synced_readme()
