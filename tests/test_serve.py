@@ -3,6 +3,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -45,6 +46,14 @@ case "${STUB_MODE:-oom}" in
   hang)
     echo 'loading model test'
     exec python -c 'import time; time.sleep(3)' ;;
+  serve)
+    echo 'loading model test'
+    exec "${STUB_PY:-python}" -c 'import time; time.sleep(1)' ;;
+  ignore-term)
+    echo 'loading model test'
+    if [ -n "${STUB_CHILD_PID:-}" ]; then echo $$ > "$STUB_CHILD_PID"; fi
+    trap '' TERM
+    exec "${STUB_PY:-python}" -c 'import time; time.sleep(60)' ;;
   bsfail)
     has_bs=0
     for a in "$@"; do
@@ -73,6 +82,12 @@ exit 0
 """
 
 CURL_STUB = """#!/bin/sh
+if [ "${STUB_CURL:-}" = ok ]; then
+  case "$*" in
+    *"/v1/chat/completions"*) echo '{"choices":[{"message":{"content":"hi"}}]}' ;;
+  esac
+  exit 0
+fi
 exit 1
 """
 
@@ -390,6 +405,98 @@ class ServeTest(unittest.TestCase):
                            "--port", str(self.port))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("without a password", r.stdout + r.stderr)
+
+    def test_successful_start_health_and_shutdown(self):
+        r = self.run_serve("--model", self.model.as_posix(), "--port", str(self.port),
+                           env={"STUB_CURL": "ok", "STUB_MODE": "serve", "STUB_PY": sys.executable})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("serving ", r.stdout)
+        self.assertIn("llama-server exited", r.stdout)
+
+    def test_low_ram_warning_uses_shared_meminfo_and_powershell(self):
+        mem = self.tmp / "meminfo"
+        mem.write_text("MemTotal: 1000 kB\nMemAvailable: 8388608 kB\n", encoding="utf-8")
+        r = self.run_serve("--dry-run", "--json", "--model", self.model.as_posix(),
+                           env={"QWEN4_MEMINFO": str(mem)})
+        data = json.loads(r.stdout)
+        self.assertTrue(any("8,192 MiB" in w for w in data["warnings"]))
+        self.write_stub("powershell.exe", "#!/bin/sh\necho 3145728\n")
+        empty = self.tmp / "meminfo-empty"
+        empty.write_text("MemTotal: 1000 kB\n", encoding="utf-8")
+        r = self.run_serve("--dry-run", "--json", "--model", self.model.as_posix(),
+                           env={"QWEN4_MEMINFO": str(empty)})
+        self.assertTrue(any("3,072 MiB" in w for w in json.loads(r.stdout)["warnings"]))
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal cleanup")
+    def test_term_ignoring_server_is_killed_after_stop_wait(self):
+        pid_file = self.tmp / "child.pid"
+        env = dict(os.environ)
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
+            "LLAMA_SERVER": (self.bin / "llama-server").as_posix(),
+            "QWEN4_LOG_DIR": (self.tmp / "logs").as_posix(),
+            "STUB_MODE": "ignore-term",
+            "STUB_CHILD_PID": pid_file.as_posix(),
+            "STUB_PY": sys.executable,
+        })
+        proc = subprocess.Popen(
+            [BASH, SERVE.as_posix(), "--no-bs", "--model", self.model.as_posix(),
+             "--port", str(self.port)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=str(ROOT))
+        deadline = time.time() + 10
+        while time.time() < deadline and not pid_file.exists():
+            if proc.poll() is not None:
+                self.fail("serve.sh exited early: " + proc.stderr.read())
+            time.sleep(0.05)
+        self.assertTrue(pid_file.exists(), "llama-server stub did not start")
+        child = int(pid_file.read_text(encoding="utf-8").strip())
+        try:
+            proc.terminate()
+            out, err = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 130, out + err)
+            with self.assertRaises(OSError):
+                os.kill(child, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                os.kill(child, 9)
+            except OSError:
+                pass
+
+    def test_model_folder_and_shard_validation(self):
+        quant = self.tmp / "quant"
+        quant.mkdir()
+        first = quant / "m-00001-of-00002.gguf"
+        second = quant / "m-00002-of-00002.gguf"
+        first.write_bytes(b"")
+        second.write_bytes(b"")
+        r = self.run_serve("--dry-run", "--json", "--model", quant.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["model"], first.as_posix())
+        second.unlink()
+        r = self.run_serve("--dry-run", "--model", first.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("shard 2 of 2 isn't next to the first", r.stderr)
+        second.write_bytes(b"")
+        (quant / "other.gguf").write_bytes(b"")
+        r = self.run_serve("--dry-run", "--model", quant.as_posix(), "--port", str(self.port))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("more than one model", r.stderr)
+
+    def test_uncensored_no_mtp_and_model_override(self):
+        other = self.tmp / "other.gguf"
+        other.write_bytes(b"")
+        r = self.run_serve("--dry-run", "--json", "--uncensored", "--no-mtp",
+                           "--model", other.as_posix(), "--port", str(self.port),
+                           env={"QWEN4_MODEL": self.model.as_posix()})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertIs(data["uncensored"], True)
+        self.assertEqual(data["model_name"], "qwen4-35b-a3b-uncensored")
+        self.assertEqual(data["model"], other.as_posix())
+        self.assertIs(data["mtp"], False)
+        self.assertNotIn("--spec-type", " ".join(data["command"]))
 
     def test_default_is_uncensored_model_at_256k(self):
         repo = helpers.copy_rtx_tree(self.tmp / "repo")

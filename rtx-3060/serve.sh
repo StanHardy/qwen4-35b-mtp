@@ -316,11 +316,12 @@ esac
 
 # RAM: the experts stay in system memory, pinned. The server takes about 19 GB after the start and up to 28 GB after
 # long prompts (two 32K starts on Dec 23: 22.3 and 27.7 GiB, the 1M preset 25.2 GiB)
-MEM_AVAIL=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
-case $MEM_AVAIL in ''|*[!0-9]*) MEM_AVAIL=0 ;; esac
+MEMINFO=${QWEN4_MEMINFO:-/proc/meminfo}
+MEM_AVAIL=$(ram_available_mib "$MEMINFO")
+case $MEM_AVAIL in ''|*[!0-9]*) MEM_AVAIL='' ;; esac
 WARNINGS=()
-if [ "$MEM_AVAIL" -gt 0 ] && [ "$MEM_AVAIL" -lt "$MIN_RAM_AVAIL_MIB" ]; then
-  WARNINGS+=("$MEM_AVAIL MiB of RAM available, the server takes about 19 GB after the start and up to 28 GB after long prompts, it may fail or swap")
+if [ -n "$MEM_AVAIL" ] && [ "$MEM_AVAIL" -gt 0 ] && [ "$MEM_AVAIL" -lt "$MIN_RAM_AVAIL_MIB" ]; then
+  WARNINGS+=("$(num "$MEM_AVAIL") MiB of RAM available, the server takes about 19 GB after the start and up to 28 GB after long prompts, it may fail or swap")
 fi
 case $HOST in 127.0.0.1|localhost|::1) ;; *)
   if [ -n "$API_KEY_FILE" ] || [ -n "$API_KEY_ENV" ]; then
@@ -476,9 +477,22 @@ prune_logs() { # LOG: keep the newest LOG_KEEP serve3060_*.log files, never this
   done < <(ls -1t "$LOGDIR"/serve3060_*.log 2>/dev/null || true)
 }
 PID='' LOG='' TAILPID='' LOG_SEQ=0
+stop_child() { # PID: TERM, wait up to 5 s, then KILL and reap
+  local pid=$1 i=0
+  [ -n "$pid" ] || return 0
+  kill "$pid" 2>/dev/null || true
+  while [ "$i" -lt 50 ] && kill -0 "$pid" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+}
 cleanup() {
-  if [ -n "$TAILPID" ]; then kill "$TAILPID" 2>/dev/null; TAILPID=''; fi
-  if [ -n "$PID" ]; then kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; PID=''; fi
+  if [ -n "${TAILPID:-}" ]; then stop_child "$TAILPID"; TAILPID=''; fi
+  if [ -n "${PID:-}" ]; then stop_child "$PID"; PID=''; fi
 }
 trap 'cleanup; exit 130' INT TERM
 trap cleanup EXIT
@@ -504,7 +518,7 @@ try() {
   while [ $((SECONDS - t0)) -lt "$START_TIMEOUT" ]; do
     kill -0 "$PID" 2>/dev/null || break
     curl -sf -m 5 "$URL/health" >/dev/null && break
-    sleep 1
+    if [ $((SECONDS - t0)) -lt 5 ]; then sleep 0.2; else sleep 1; fi
     elapsed=$((SECONDS - t0))
     if [ "$elapsed" -ge "$next_report" ]; then
       last=$(grep -v '^[[:space:]]*$' "$LOG" 2>/dev/null | tail -n 1 || true)
