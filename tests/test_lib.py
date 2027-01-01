@@ -1,5 +1,4 @@
 import os
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -19,9 +18,6 @@ class LibTest(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-
-    def write_stub(self, directory, name, text):
-        return helpers.write_stub(directory, name, text)
 
     def run_lib(self, code, *args, env=None):
         script = self.tmp / "run.sh"
@@ -51,7 +47,7 @@ class LibTest(unittest.TestCase):
         self.assertEqual(self.run_lib('ram_available_mib "$1"', mem).stdout.strip(), "2")
         empty = self.tmp / "no-avail"
         empty.write_text("MemTotal: 1000 kB\n", encoding="utf-8")
-        self.write_stub(self.bin, "powershell.exe", "#!/bin/sh\necho 3145728\n")
+        helpers.write_stub(self.bin, "powershell.exe", "#!/bin/sh\necho 3145728\n")
         env = {"PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}"}
         self.assertEqual(self.run_lib('ram_available_mib "$1"', empty, env=env).stdout.strip(), "3072")
 

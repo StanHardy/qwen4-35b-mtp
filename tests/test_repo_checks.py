@@ -1,7 +1,8 @@
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from tests import helpers
+
+ROOT = helpers.ROOT
 
 
 class RepoChecksTest(unittest.TestCase):

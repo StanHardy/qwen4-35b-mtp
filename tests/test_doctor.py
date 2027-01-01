@@ -2,7 +2,6 @@ import json
 import os
 import shlex
 import stat
-import shutil
 import subprocess
 import sys
 import tempfile

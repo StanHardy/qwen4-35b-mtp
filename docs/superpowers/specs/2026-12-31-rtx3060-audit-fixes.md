@@ -1,6 +1,6 @@
 # RTX 3060 Repo Audit and 10/10 Hardening Spec
 
-> **Status: archived; implemented in earlier commits on `master`; superseded by the 2027-01-01 full-audit [spec](2027-01-01-rtx3060-full-audit.md) and [plan](../plans/2027-01-01-rtx3060-full-audit-plan.md).**
+> **Status: archived; implemented in commits `137c845..444a1be`; superseded by the 2027-01-01 full-audit [spec](2027-01-01-rtx3060-full-audit.md) and [plan](../plans/2027-01-01-rtx3060-full-audit-plan.md).**
 
 **Date:** 2026-12-31
 **Repo:** `qwen4-35b-mtp` at commit `db9d35c` (working tree clean before this audit)

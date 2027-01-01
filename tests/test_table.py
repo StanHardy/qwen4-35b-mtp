@@ -13,8 +13,9 @@ from unittest import mock
 
 import presets
 import table
+from tests import helpers
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = helpers.ROOT
 
 CARD = """---
 card: Test GPU

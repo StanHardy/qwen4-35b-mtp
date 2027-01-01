@@ -18,10 +18,10 @@ from `rtx-3060/presets.conf`, the shared preset source read by `serve.sh`, `pair
 `python3 table.py --check` validates the cards, README.md's speed table, and the preset table generated from
 `presets.conf`, and rejects preset names or `--preset` examples written into README prose outside the
 generated table. `python3 presets.py --validate`, `--list`, `--json [--name NAME]` and `--file PATH` inspect
-the preset file; `QWEN4_PRESETS_FILE` points the preset readers at another file, so it overrides the table for those
-readers while `table.py --check` still uses `rtx-3060/presets.conf` (the card limits shared by `serve.sh`,
-`doctor.sh` and the tests live in `rtx-3060/card.conf`, and the MoE cache shrink formula shared by `serve.sh`
-and `doctor.sh` lives in `rtx-3060/moe-cache.sh`).
+the preset file; `QWEN4_PRESETS_FILE` points the preset readers at another file, so it overrides the table
+for those readers while `table.py --check` still uses `rtx-3060/presets.conf` (the card limits shared by
+`serve.sh`, `doctor.sh` and the tests live in `rtx-3060/card.conf`, and the MoE cache shrink formula shared
+by `serve.sh` and `doctor.sh` lives in `rtx-3060/moe-cache.sh`).
 
 ## Tests
 

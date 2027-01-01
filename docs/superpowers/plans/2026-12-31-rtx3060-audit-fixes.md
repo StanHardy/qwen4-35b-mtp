@@ -1,6 +1,6 @@
 # RTX 3060 Audit Fixes Implementation Plan
 
-> **Status: archived; implemented in earlier commits on `master`; superseded by the 2027-01-01 full-audit [spec](../specs/2027-01-01-rtx3060-full-audit.md) and [plan](2027-01-01-rtx3060-full-audit-plan.md).**
+> **Status: archived; implemented in commits `137c845..444a1be`; superseded by the 2027-01-01 full-audit [spec](../specs/2027-01-01-rtx3060-full-audit.md) and [plan](2027-01-01-rtx3060-full-audit-plan.md).**
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -20,7 +20,7 @@
 - Never change measured numbers, the pinned commit `8326b562193de2755c46e908ac4809fec089aa58`, pinned URLs, file sizes, or SHA-256 values.
 - Keep `rtx-3060/strata_vocab.py` output byte-identical: SHA-256 `9dbc21f91b07a11a20d0475bbfea98f2c9362d6ea1c51e6e85154f10eb200634` from the first 32,768 ids.
 - Every script error exits nonzero with a message that includes the script name; no Python traceback for bad input or I/O errors.
-- Commit style: `Fix:` / `Docs:` / `Feat:` with a colon, bullet body. No AI attribution footer (the local commit-msg hook strips them). Do not push. Never modify `llama.cpp-3060/` or model folders.
+- Commit style: `Fix:` / `Docs:` / `Feat:` with a colon, bullet body. No AI attribution footer (the local commit-msg hook strips them). Nothing was pushed during that audit pass. Never modify `llama.cpp-3060/` or model folders.
 - Keep help text accurate for Windows Git Bash paths and aliases.
 
 ## Review Focus
