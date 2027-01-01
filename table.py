@@ -87,16 +87,43 @@ def load_presets(path=None):
 
 
 def preset_table(presets):
-    out = ["| preset | window | KV cache | MTP n-max | MoE cache on the card |",
-           "|---|---|---|---|---|"]
+    out = ["| preset | window | KV cache | MTP n-max | MoE cache on the card | Fast-prefill |",
+           "|---|---|---|---|---|---|"]
     default_name = presets[0]["name"] if presets else None
     for p in presets:
         if p["name"] == default_name:
             label = f"`./rtx-3060/serve.sh` ({p['name']})"
         else:
             label = f"`./rtx-3060/serve.sh {p['name']}`"
-        out.append(f"| {label} | {p['ctx']:,} | {p['kv']} | {p['nmax']} | {p['cache']:,} MiB |")
+        if p["fast_cache"] > 0:
+            fast = f"{p['fast_cache']:,} MiB cache, batch {p['fast_batch']:,}"
+        else:
+            fast = "-"
+        out.append(f"| {label} | {p['ctx']:,} | {p['kv']} | {p['nmax']} | {p['cache']:,} MiB | {fast} |")
     return "\n".join(out)
+
+
+def prose_errors(label, text, names):
+    """Report preset names or --preset examples in README prose outside the generated table."""
+    errors = []
+    active = set(names)
+    for name in names:
+        patterns = (
+            (rf"`{re.escape(name)}`", f"mentions preset `{name}`"),
+            (rf"(?<![A-Za-z0-9_.-]){re.escape(name)}\s+preset\b", f"mentions preset name {name!r}"),
+            (rf"--preset\s+{re.escape(name)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", f"hardcodes --preset {name}"),
+        )
+        for pattern, message in patterns:
+            if re.search(pattern, text):
+                errors.append(f"{label}: prose {message} outside the generated preset table; "
+                              "link to the table or use PRESET")
+    stale = set(re.findall(r"`([0-9]+[km])`", text))
+    stale.update(re.findall(r"(?<![A-Za-z0-9_.-])([0-9]+[km])\s+preset\b", text))
+    stale.update(re.findall(r"--preset\s+([0-9]+[km])(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", text))
+    for name in sorted(stale - active):
+        errors.append(f"{label}: prose mentions stale preset `{name}` outside the generated preset table; "
+                      "link to the table or use PRESET")
+    return errors
 
 
 def read_readme():
@@ -233,6 +260,12 @@ def main(argv=None):
             sys.exit("README.md: speed table is out of date, run python3 table.py")
         if pmiddle != wanted_presets:
             sys.exit("rtx-3060/README.md: preset table is out of date, run python3 table.py")
+        prose = prose_errors("README.md", before + after, [p["name"] for p in preset_rows])
+        prose += prose_errors("rtx-3060/README.md", pbefore + pafter, [p["name"] for p in preset_rows])
+        if prose:
+            for problem in prose:
+                print(problem, file=sys.stderr)
+            sys.exit(1)
         print(f"{len(rows)} card{'' if len(rows) == 1 else 's'}, all good")
         return
     write_files([

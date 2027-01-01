@@ -17,9 +17,10 @@
 #          --host H (default 127.0.0.1), --port N (default 8080), --model PATH (a quant's folder or its first .gguf shard),
 #          -- <more llama-server args>
 # Env: LLAMA_SERVER (default ./llama.cpp-3060/build/bin/llama-server, or the .exe under build/bin/Release on Windows),
-#      QWEN4_MODEL (same as --model), QWEN4_LOG_DIR (default ~/.cache/qwen4-35b-mtp), QWEN4_LOG_KEEP (default 10)
+#      QWEN4_MODEL (same as --model), QWEN4_LOG_DIR (default ~/.cache/qwen4-35b-mtp), QWEN4_LOG_KEEP (default 10),
+#      QWEN4_PRESETS_FILE (default rtx-3060/presets.conf)
 #
-# The reference cache sizes are for a headless RTX 3060 12 GB with 11,962 MiB free. With a monitor on the card there is less
+# The reference cache sizes are for a headless RTX 3060 12 GB with the reference free VRAM in rtx-3060/card.conf. With less
 # free, and the MoE cache shrinks by the difference. After the start it waits for /health and sends one real request.
 # When the card runs out of memory the cache steps down 512 MiB (to 256 MiB), then the window 16,384 tokens (down to 16,384).
 set -u -o pipefail
@@ -46,8 +47,14 @@ in_range() {
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-REF_FREE=11962
-FAST_BATCH=4096
+CARD_FILE="$HERE/card.conf"
+[ -r "$CARD_FILE" ] || die "can't read $CARD_FILE"
+# shellcheck source=rtx-3060/card.conf
+source "$CARD_FILE" || die "can't read $CARD_FILE"
+CACHE_LIB="$HERE/moe-cache.sh"
+[ -r "$CACHE_LIB" ] || die "can't read $CACHE_LIB"
+# shellcheck source=rtx-3060/moe-cache.sh
+source "$CACHE_LIB" || die "can't read $CACHE_LIB"
 PRESET='' STOCK=0 MTP=1 NMAX='' CACHE='' THREADS='' BSAMP=1 FAST=0 DRYRUN=0 JSONOUT=0 HOST=127.0.0.1 PORT=8080
 UNCENSORED=0 START_TIMEOUT=1800 API_KEY_FILE='' API_KEY_ENV=''
 LOG_KEEP=${QWEN4_LOG_KEEP:-10}
@@ -58,29 +65,51 @@ NAME=qwen4-35b-a3b GET='./rtx-3060/download.sh' PICKED=''
 LOGDIR=${QWEN4_LOG_DIR:-$HOME/.cache/qwen4-35b-mtp}
 
 # presets.conf: whitespace-separated rows; comments and blank lines are ignored; the first row is the default
-PRESETS_FILE="$HERE/presets.conf"
+if [ -n "${QWEN4_PRESETS_FILE:-}" ]; then
+  PRESETS_FILE=$QWEN4_PRESETS_FILE
+  PRESETS_LABEL=$QWEN4_PRESETS_FILE
+else
+  PRESETS_FILE="$HERE/presets.conf"
+  PRESETS_LABEL=rtx-3060/presets.conf
+fi
 [ -r "$PRESETS_FILE" ] || die "can't read $PRESETS_FILE"
 PRESET_NAMES=() PRESET_CTX=() PRESET_KV=() PRESET_NMAX=() PRESET_BATCH=()
-PRESET_CACHE=() PRESET_DUB=() PRESET_FAST=()
+PRESET_CACHE=() PRESET_DUB=() PRESET_FAST=() PRESET_FBATCH=()
 read_presets() {
-  local line=0 name ctx kv nmax batch cache dub fast rest seen=' ' v
-  while IFS=$' \t\r' read -r name ctx kv nmax batch cache dub fast rest || [ -n "$name$ctx$kv$nmax$batch$cache$dub$fast$rest" ]; do
+  local line=0 name ctx kv nmax batch cache dub fast fbatch rest seen=' ' v
+  while IFS=$' \t\r' read -r name ctx kv nmax batch cache dub fast fbatch rest || [ -n "$name$ctx$kv$nmax$batch$cache$dub$fast$fbatch$rest" ]; do
     line=$((line + 1))
     case $name in ''|\#*) continue ;; esac
-    fast=${fast%$'\r'}
-    case $rest in '') ;; *) die "rtx-3060/presets.conf: line $line: expected 8 columns" ;; esac
-    case $name in *[!A-Za-z0-9_.-]*|[!A-Za-z0-9]*) die "rtx-3060/presets.conf: line $line: bad preset name $name" ;; esac
-    case " $seen " in *" $name "*) die "rtx-3060/presets.conf: line $line: duplicate preset $name" ;; esac
+    fbatch=${fbatch%$'\r'}
+    if [ -z "$ctx" ] || [ -z "$kv" ] || [ -z "$nmax" ] || [ -z "$batch" ] || [ -z "$cache" ] || [ -z "$dub" ] || [ -z "$fast" ] || [ -z "$fbatch" ]; then
+      die "$PRESETS_LABEL: line $line: expected 9 columns (name ctx kv nmax batch cache draft_ub fast_cache fast_batch)"
+    fi
+    case $rest in '') ;; *) die "$PRESETS_LABEL: line $line: expected 9 columns" ;; esac
+    case $name in *[!A-Za-z0-9_.-]*|[!A-Za-z0-9]*) die "$PRESETS_LABEL: line $line: bad preset name $name" ;; esac
+    case " $seen " in *" $name "*) die "$PRESETS_LABEL: line $line: duplicate preset $name" ;; esac
     seen="$seen$name "
-    case $kv in ''|*[!A-Za-z0-9_.-]*) die "rtx-3060/presets.conf: line $line: bad kv value $kv for $name" ;; esac
-    for v in "$ctx" "$nmax" "$batch" "$cache" "$dub" "$fast"; do
-      case $v in ''|*[!0-9]*) die "rtx-3060/presets.conf: line $line: expected 8 columns and whole numbers" ;; esac
+    case $kv in ''|*[!A-Za-z0-9_.-]*) die "$PRESETS_LABEL: line $line: bad kv value $kv for $name" ;; esac
+    for v in "$ctx" "$nmax" "$batch" "$cache" "$dub" "$fast" "$fbatch"; do
+      case $v in ''|*[!0-9]*) die "$PRESETS_LABEL: line $line: expected 9 columns and whole numbers" ;; esac
+      if [ "$v" != 0 ]; then
+        case $v in 0*) die "$PRESETS_LABEL: line $line: whole numbers must not have leading zeros" ;; esac
+      fi
+      [ ${#v} -le 10 ] || die "$PRESETS_LABEL: line $line: number too large (max 2147483647)"
     done
-    [ "$ctx" -gt 0 ] && [ "$nmax" -gt 0 ] || die "rtx-3060/presets.conf: line $line: ctx and nmax must be greater than 0"
+    for v in "$ctx" "$nmax" "$batch" "$cache" "$dub" "$fast" "$fbatch"; do
+      [ "$v" -le 2147483647 ] || die "$PRESETS_LABEL: line $line: number too large (max 2147483647)"
+    done
+    [ "$ctx" -gt 0 ] && [ "$nmax" -gt 0 ] || die "$PRESETS_LABEL: line $line: ctx and nmax must be greater than 0"
+    if [ "$fast" -gt 0 ]; then
+      [ "$fbatch" -gt 0 ] || die "$PRESETS_LABEL: line $line: fast_cache and fast_batch must both be 0 or greater than 0 for $name"
+    else
+      [ "$fbatch" -eq 0 ] || die "$PRESETS_LABEL: line $line: fast_cache and fast_batch must both be 0 or greater than 0 for $name"
+    fi
     PRESET_NAMES+=("$name") PRESET_CTX+=("$ctx") PRESET_KV+=("$kv") PRESET_NMAX+=("$nmax")
     PRESET_BATCH+=("$batch") PRESET_CACHE+=("$cache") PRESET_DUB+=("$dub") PRESET_FAST+=("$fast")
+    PRESET_FBATCH+=("$fbatch")
   done < "$PRESETS_FILE"
-  [ "${#PRESET_NAMES[@]}" -gt 0 ] || die "rtx-3060/presets.conf has no presets"
+  [ "${#PRESET_NAMES[@]}" -gt 0 ] || die "$PRESETS_LABEL has no presets"
 }
 read_presets
 preset_exists() {
@@ -95,12 +124,12 @@ load_preset() {
   for i in "${!PRESET_NAMES[@]}"; do
     [ "${PRESET_NAMES[$i]}" = "$want" ] || continue
     CTX=${PRESET_CTX[$i]} KV=${PRESET_KV[$i]} DEF_NMAX=${PRESET_NMAX[$i]}
-    DEF_CACHE=${PRESET_CACHE[$i]} FAST_CACHE=${PRESET_FAST[$i]}
+    DEF_CACHE=${PRESET_CACHE[$i]} FAST_CACHE=${PRESET_FAST[$i]} FAST_BATCH=${PRESET_FBATCH[$i]}
     [ "${PRESET_BATCH[$i]}" = 0 ] && UB='' || UB=${PRESET_BATCH[$i]}
     [ "${PRESET_DUB[$i]}" = 0 ] && DRAFT_UB='' || DRAFT_UB=${PRESET_DUB[$i]}
     return 0
   done
-  die "rtx-3060/presets.conf: unknown preset $want"
+  die "$PRESETS_LABEL: unknown preset $want"
 }
 fast_preset_info() {
   local i
@@ -114,11 +143,11 @@ fast_preset_info() {
 }
 show_help() {
   sed -n '2,/^set -u -o pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
-  printf '\nPresets from rtx-3060/presets.conf (first row is the default):\n'
+  printf '\nPresets from %s (first row is the default):\n' "$PRESETS_LABEL"
   local i
   for i in "${!PRESET_NAMES[@]}"; do
     printf '  %-5s %s window, %s cache, MTP n-max %s' "${PRESET_NAMES[$i]}" "$(num "${PRESET_CTX[$i]}")" "${PRESET_KV[$i]}" "${PRESET_NMAX[$i]}"
-    [ "${PRESET_FAST[$i]}" -gt 0 ] && printf ', fast-prefill cache %s MiB' "$(num "${PRESET_FAST[$i]}")"
+    [ "${PRESET_FAST[$i]}" -gt 0 ] && printf ', fast-prefill cache %s MiB, batch %s' "$(num "${PRESET_FAST[$i]}")" "$(num "${PRESET_FBATCH[$i]}")"
     [ "${PRESET_NAMES[$i]}" = "$DEFAULT_PRESET" ] && printf ' (default)'
     printf '\n'
   done
@@ -158,14 +187,14 @@ done
 [ "$NAME" = qwen4-35b-a3b ] || MODEL=$ROOT/qwen4-uncensored
 MODEL=${PICKED:-$MODEL}
 
-# preset: window, K/V type, n-max, batch, MoE cache MiB on a card with REF_FREE free, draft ubatch past 32K
+# preset: window, K/V type, n-max, batch, MoE cache MiB on a card with REF_FREE_MIB free, draft ubatch past 32K
 load_preset "$PRESET"
 if [ "$FAST" = 1 ]; then
   if [ "$FAST_CACHE" -le 0 ]; then
     if fast_preset_info; then
       die "--fast-prefill is tuned for the $FAST_PRESET_NAME preset (base cache $FAST_PRESET_CACHE MiB and -b/-ub $FAST_BATCH); for other presets pass --cache and -- directly"
     else
-      die "--fast-prefill isn't available: no preset in rtx-3060/presets.conf has a fast-prefill cache"
+      die "--fast-prefill isn't available: no preset in $PRESETS_LABEL has a fast-prefill cache"
     fi
   fi
   DEF_CACHE=$FAST_CACHE
@@ -225,13 +254,9 @@ GPUQ=$(nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheade
 GPU_NAME=$(cut -d, -f1 <<<"$GPUQ" | sed 's/^ *//')
 FREE=$(cut -d, -f3 <<<"$GPUQ" | tr -d ' ')
 case $FREE in ''|*[!0-9]*) die "nvidia-smi gave no free VRAM number: $GPUQ" ;; esac
-[ "$FREE" -ge 9000 ] || die "only $FREE MiB of VRAM free on $GPU_NAME: the presets need about 11,500 MiB (close what holds the card, nvidia-smi shows it)"
+[ "$FREE" -ge "$MIN_FREE_VRAM_MIB" ] || die "only $FREE MiB of VRAM free on $GPU_NAME: the presets need about $(num "$WARN_FREE_VRAM_MIB") MiB (close what holds the card, nvidia-smi shows it)"
 if [ -z "$CACHE" ]; then
-  CACHE=$DEF_CACHE
-  if [ "$FREE" -lt "$REF_FREE" ]; then
-    CACHE=$(( (DEF_CACHE - (REF_FREE - FREE)) / 64 * 64 ))
-    [ "$CACHE" -lt 256 ] && CACHE=256
-  fi
+  CACHE=$(moe_cache_size "$DEF_CACHE" "$FREE")
 fi
 
 # model: a folder resolves to the one quant in it (or one folder down), then every shard has to be there
@@ -278,7 +303,7 @@ esac
 MEM_AVAIL=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)
 case $MEM_AVAIL in ''|*[!0-9]*) MEM_AVAIL=0 ;; esac
 WARNINGS=()
-if [ "$MEM_AVAIL" -gt 0 ] && [ "$MEM_AVAIL" -lt 28000 ]; then
+if [ "$MEM_AVAIL" -gt 0 ] && [ "$MEM_AVAIL" -lt "$MIN_RAM_AVAIL_MIB" ]; then
   WARNINGS+=("$MEM_AVAIL MiB of RAM available, the server takes about 19 GB after the start and up to 28 GB after long prompts, it may fail or swap")
 fi
 case $HOST in 127.0.0.1|localhost|::1) ;; *)

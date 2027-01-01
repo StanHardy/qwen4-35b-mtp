@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # doctor.sh: check this machine for the RTX 3060 Qwen4-35B-A3B recipe before a build or download.
 #
-#   ./rtx-3060/doctor.sh          check tools, GPU, VRAM, RAM and disk
-#   ./rtx-3060/doctor.sh --json   same checks, one JSON object on stdout (exit 1 if any fail)
-#   ./rtx-3060/doctor.sh --help   show this help
+#   ./rtx-3060/doctor.sh                   check tools, GPU, VRAM, RAM and disk
+#   ./rtx-3060/doctor.sh --json            same checks, one JSON object on stdout (exit 1 if any fail)
+#   ./rtx-3060/doctor.sh --preset NAME     also show that preset's settings and how serve.sh would size it
+#   ./rtx-3060/doctor.sh --help            show this help
 #
-# It checks git, curl, Python 3, CMake 3.18+, nvcc (CUDA 12.4+), a C++17 compiler, nvidia-smi with at least
-# 9,000 MiB free VRAM (warns below 11,500), RAM (warns below 28,000 MiB available; reads /proc/meminfo,
-# or Windows PowerShell) and free disk at the repo root (about 32 GB for the official model; 52.6 GB with the uncensored model too).
+# It checks git, curl, Python 3, CMake 3.18+, nvcc (CUDA 12.4+), a C++17 compiler, nvidia-smi against the VRAM
+# limits in rtx-3060/card.conf, RAM against the limit there (reads /proc/meminfo, or Windows PowerShell) and free disk at
+# the repo root (about 32 GB for the official model; 52.6 GB with the uncensored model too).
 # It exits 0 when no check fails, 1 otherwise, and never loads a model or needs a GPU for --help.
 set -u -o pipefail
 
 PASS=0 WARN=0 FAIL=0 NOTE=0
 JSON=0
+PRESET_NAME=''
 CHECKS=''
+
+num() { local n=$1 out=''; while [ ${#n} -gt 3 ]; do out=",${n:${#n}-3}$out"; n=${n:0:${#n}-3}; done; printf '%s' "$n$out"; }
 
 json_escape() {
   local s=$1
@@ -75,17 +79,37 @@ ver_ge() {
 while [ $# -gt 0 ]; do
   case $1 in
     --json) JSON=1 ;;
+    --preset)
+      [ $# -ge 2 ] && [ -n "$2" ] || { printf 'doctor.sh: --preset needs a name (see ./rtx-3060/doctor.sh --help)\n' >&2; exit 2; }
+      PRESET_NAME=$2
+      shift ;;
     -h|--help) sed -n '2,/^set -u -o pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) printf 'doctor.sh: unknown argument: %s (see ./rtx-3060/doctor.sh --help)\n' "$1" >&2; exit 2 ;;
   esac
   shift
 done
 
-case ${BASH_SOURCE[0]} in
-  */*) HERE=$(cd "${BASH_SOURCE[0]%/*}" && pwd) ;;
-  *)   HERE=$(pwd) ;;
+src=${BASH_SOURCE[0]//\\//}
+case $src in
+  */*) here_dir=${src%/*} ;;
+  *)   here_dir=. ;;
 esac
+HERE=$(cd "$here_dir" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
+CARD_FILE="$HERE/card.conf"
+if [ ! -r "$CARD_FILE" ]; then
+  printf "doctor.sh: can't read %s\n" "$CARD_FILE" >&2
+  exit 2
+fi
+# shellcheck source=rtx-3060/card.conf
+. "$CARD_FILE"
+CACHE_LIB="$HERE/moe-cache.sh"
+if [ ! -r "$CACHE_LIB" ]; then
+  printf "doctor.sh: can't read %s\n" "$CACHE_LIB" >&2
+  exit 2
+fi
+# shellcheck source=rtx-3060/moe-cache.sh
+. "$CACHE_LIB"
 WINDOWS=0
 case ${OSTYPE:-} in msys*|cygwin*|win32*) WINDOWS=1 ;; esac
 
@@ -200,6 +224,7 @@ else
 fi
 
 # GPU and free VRAM
+GFREE=''
 if ! command -v nvidia-smi >/dev/null 2>&1; then
   fail gpu "nvidia-smi not found: install the NVIDIA driver and put nvidia-smi on PATH"
 else
@@ -214,19 +239,22 @@ else
     gfree=${gfree// /}
     if ! [[ $gfree =~ ^[0-9]+$ ]] || ! [[ $gtotal =~ ^[0-9]+$ ]]; then
       fail gpu "nvidia-smi gave no usable VRAM numbers: $first"
-    elif [ "$gfree" -lt 9000 ]; then
-      fail gpu "GPU: $gname, $gfree MiB free of $gtotal MiB: the presets need about 11,500 MiB; close what holds the card (nvidia-smi shows it)"
-    elif [ "$gfree" -lt 11500 ]; then
-      warn gpu "GPU: $gname, $gfree MiB free of $gtotal MiB: below the 11,500 MiB the presets want; serve.sh shrinks the MoE cache and speed drops (a monitor on the card also takes VRAM)"
     else
-      ok gpu "GPU: $gname, $gfree MiB free of $gtotal MiB"
+      GFREE=$gfree
+      if [ "$gfree" -lt "$MIN_FREE_VRAM_MIB" ]; then
+        fail gpu "GPU: $gname, $gfree MiB free of $gtotal MiB: the presets need about $(num "$WARN_FREE_VRAM_MIB") MiB; close what holds the card (nvidia-smi shows it)"
+      elif [ "$gfree" -lt "$WARN_FREE_VRAM_MIB" ]; then
+        warn gpu "GPU: $gname, $gfree MiB free of $gtotal MiB: below the $(num "$WARN_FREE_VRAM_MIB") MiB the presets want; serve.sh shrinks the MoE cache and speed drops (a monitor on the card also takes VRAM)"
+      else
+        ok gpu "GPU: $gname, $gfree MiB free of $gtotal MiB"
+      fi
     fi
   fi
 fi
 
 # System RAM: /proc/meminfo on Linux, or Windows PowerShell/wmic when MemAvailable is absent
 MEMINFO=${QWEN4_DOCTOR_MEMINFO:-/proc/meminfo}
-MEM_KB='' MEM_READ=0
+MEM_KB='' MEM_READ=0 MEM_MIB=''
 if [ -r "$MEMINFO" ]; then
   MEM_READ=1
   while IFS=: read -r key value; do
@@ -251,8 +279,8 @@ if ! [[ ${MEM_KB:-} =~ ^[0-9]+$ ]] && { [ "$MEM_READ" = 1 ] || [ "$MEMINFO" = "/
 fi
 if [[ ${MEM_KB:-} =~ ^[0-9]+$ ]]; then
   MEM_MIB=$((MEM_KB / 1024))
-  if [ "$MEM_MIB" -lt 28000 ]; then
-    warn ram "RAM: $MEM_MIB MiB available: below 28,000 MiB; the server takes about 19 GB after the start and up to 28 GB after long prompts (32 GB is the floor)"
+  if [ "$MEM_MIB" -lt "$MIN_RAM_AVAIL_MIB" ]; then
+    warn ram "RAM: $MEM_MIB MiB available: below $(num "$MIN_RAM_AVAIL_MIB") MiB; the server takes about 19 GB after the start and up to 28 GB after long prompts (32 GB is the floor)"
   else
     ok ram "RAM: $MEM_MIB MiB available"
   fi
@@ -260,6 +288,64 @@ elif [ "$MEM_READ" = 1 ]; then
   note ram "RAM skipped: no MemAvailable line in $MEMINFO (32 GB RAM is the floor)"
 else
   note ram "RAM skipped: $MEMINFO is not readable (on Windows check 32 GB RAM yourself; the server needs 32 GB)"
+fi
+
+# The chosen preset, if any: static settings and how serve.sh would size the MoE cache.
+if [ -n "$PRESET_NAME" ]; then
+  if [ -z "$PY" ]; then
+    fail preset "preset $PRESET_NAME: Python 3 is needed to read presets.conf"
+  elif [ ! -f "$ROOT/presets.py" ]; then
+    fail preset "preset $PRESET_NAME: presets.py not found in $ROOT"
+  else
+    info=$("$PY" "$ROOT/presets.py" --json --name "$PRESET_NAME" 2>&1) && info_ok=1 || info_ok=0
+    if [ "$info_ok" != 1 ]; then
+      fail preset "preset $PRESET_NAME: $(trim "$info")"
+    else
+      fields=$("$PY" -c 'import json, sys; d = json.loads(sys.argv[1]); print(d["ctx"], d["kv"], d["nmax"], d["batch"], d["cache"], d["fast_cache"], d["fast_batch"])' "$info" 2>/dev/null) || fields=''
+      if [ -z "$fields" ]; then
+        fail preset "preset $PRESET_NAME: can't read preset data from presets.py"
+      else
+        read -r pctx pkv pnmax pbatch pcache pfast_cache pfast_batch <<< "$fields"
+        preset_status=ok
+        if [ "$pbatch" = 0 ]; then pbat="llama.cpp default batch"; else pbat="batch -b/-ub $pbatch"; fi
+        preset_msg="preset $PRESET_NAME: $(num "$pctx") window, $pkv KV cache, MTP n-max $pnmax, $pbat, MoE cache $(num "$pcache") MiB"
+        if [ "$pfast_cache" -gt 0 ]; then
+          preset_msg="$preset_msg, fast-prefill $(num "$pfast_cache") MiB cache with -b/-ub $(num "$pfast_batch")"
+        fi
+        if [[ ${GFREE:-} =~ ^[0-9]+$ ]]; then
+          if [ "$GFREE" -lt "$MIN_FREE_VRAM_MIB" ]; then
+            preset_msg="$preset_msg; $(num "$GFREE") MiB free VRAM is below the $(num "$MIN_FREE_VRAM_MIB") MiB minimum so serve.sh will refuse to start"
+            preset_status=fail
+          elif moe_cache_shrinks "$GFREE"; then
+            pcache_adj=$(moe_cache_size "$pcache" "$GFREE")
+            preset_msg="$preset_msg; $(num "$GFREE") MiB free VRAM makes serve.sh shrink the MoE cache to $(num "$pcache_adj") MiB (speed drops)"
+            if [ "$pfast_cache" -gt 0 ]; then
+              pfast_adj=$(moe_cache_size "$pfast_cache" "$GFREE")
+              preset_msg="$preset_msg; the fast-prefill cache shrinks to $(num "$pfast_adj") MiB"
+            fi
+            [ "$preset_status" = ok ] && preset_status=warn
+          else
+            preset_msg="$preset_msg; $(num "$GFREE") MiB free VRAM keeps the MoE cache at $(num "$pcache") MiB"
+            if [ "$pfast_cache" -gt 0 ]; then
+              preset_msg="$preset_msg and the fast-prefill cache at $(num "$pfast_cache") MiB"
+            fi
+          fi
+        else
+          preset_msg="$preset_msg; free VRAM is unknown so the cache size was not checked"
+          [ "$preset_status" = ok ] && preset_status=note
+        fi
+        if [[ ${MEM_MIB:-} =~ ^[0-9]+$ ]]; then
+          if [ "$MEM_MIB" -lt "$MIN_RAM_AVAIL_MIB" ]; then
+            preset_msg="$preset_msg; $(num "$MEM_MIB") MiB RAM available is below the $(num "$MIN_RAM_AVAIL_MIB") MiB warning so serve.sh will warn and may swap"
+            [ "$preset_status" = fail ] || preset_status=warn
+          fi
+        else
+          preset_msg="$preset_msg; RAM available is unknown"
+        fi
+        record "$preset_status" preset "$preset_msg"
+      fi
+    fi
+  fi
 fi
 
 # Free disk at the repo root: about 32 GB for the official model, 52.6 GB with the uncensored model too.
