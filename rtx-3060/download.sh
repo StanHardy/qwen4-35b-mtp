@@ -231,18 +231,22 @@ fetch_chunk() { # FILE SIZE INDEX PARTS (background worker; appends with --range
       "$URL/${file##*/}" 2>/dev/null | head -c $((expected - have + 1)) >> "$chunk" || true
     have=$(size "$chunk")
     [ "$have" -le "$expected" ] || return 2
-    if [ "$have" -lt "$expected" ] && [ "$have" = "$before" ]; then
-      if [ "$try" -ge 5 ]; then
-        printf 'download.sh: %s chunk %s stopped at %s/%s bytes after %s tries\n' \
-          "${file##*/}" "$index" "$have" "$expected" "$try" >&2
-        return 1
-      fi
-      delay=$(retry_delay "$try")
-      try=$((try + 1))
+    [ "$have" -lt "$expected" ] || break
+    if [ "$try" -ge 5 ]; then
+      printf 'download.sh: %s chunk %s stopped at %s/%s bytes after %s tries\n' \
+        "${file##*/}" "$index" "$have" "$expected" "$try" >&2
+      return 1
+    fi
+    delay=$(retry_delay "$try")
+    try=$((try + 1))
+    if [ "$have" = "$before" ]; then
       printf 'download.sh: %s chunk %s has no new bytes; retrying in %s s (try %s of 5)\n' \
         "${file##*/}" "$index" "$delay" "$try" >&2
-      sleep "$delay"
+    else
+      printf 'download.sh: %s chunk %s stopped at %s/%s bytes; retrying in %s s (try %s of 5)\n' \
+        "${file##*/}" "$index" "$have" "$expected" "$delay" "$try" >&2
     fi
+    sleep "$delay"
   done
   [ "$have" = "$expected" ]
 }

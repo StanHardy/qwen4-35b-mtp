@@ -92,6 +92,18 @@ if [ -n "$range" ]; then
     touch "$CURL_READY"
     exec __PY__ -c 'import time; time.sleep(60)'
   fi
+  if [ -n "${RANGE_PARTIAL_FILE:-}" ]; then
+    end=${range#*-}
+    if [ "$end" = 3 ]; then
+      n=0
+      [ -f "$RANGE_PARTIAL_FILE" ] && n=$(cat "$RANGE_PARTIAL_FILE")
+      if [ "$n" -lt 1 ]; then
+        echo 1 > "$RANGE_PARTIAL_FILE"
+        printf '01'
+        exit 18
+      fi
+    fi
+  fi
   if [ "${RANGE_FAIL:-0}" = 1 ]; then exit 1; fi
   if [ "${RANGE_IGNORED:-0}" = 1 ] || [ "${RANGE_IGNORED_AFTER_PROBE:-0}" = 1 ]; then
     if [ "${RANGE_BIG:-0}" = 1 ]; then
@@ -388,7 +400,38 @@ exit 1
         self.assertEqual(model.read_bytes(), PATTERN)
         self.assertIn("model connection dropped", r.stdout)
         self.assertIn("try 3 of 5", r.stdout)
-        self.assertEqual(sleep_log.read_text(encoding="utf-8").split(), ["3", "6"])
+        delays = [value for value in sleep_log.read_text(encoding="utf-8").split()
+                  if value.isdigit()]
+        self.assertEqual(delays, ["3", "6"])
+
+    def test_parallel_chunk_partial_progress_reports_bytes_and_backs_off(self):
+        sleep_log = self.root / "sleeps.log"
+        r = self.run_small("--no-check", env={
+            "RANGE_PARTIAL_FILE": str(self.root / "partial"),
+            "SLEEP_LOG": str(sleep_log),
+        })
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.root / MODEL_REL).read_bytes(), PATTERN)
+        self.assertIn("chunk 0 stopped at 2/4 bytes; retrying in 3 s (try 2 of 5)", r.stderr)
+        self.assertIn("3", sleep_log.read_text(encoding="utf-8").split())
+
+    def test_single_stream_exhaustion_reports_bytes_and_tries(self):
+        model = self.root / MODEL_REL
+        model.parent.mkdir(parents=True)
+        (model.parent / (model.name + ".part")).write_bytes(b"0123")
+        sleep_log = self.root / "sleeps.log"
+        r = self.run_small("--no-check", env={
+            "SINGLE_FAIL_TIMES": "5",
+            "SINGLE_FAIL_FILE": str(self.root / "single-fails"),
+            "SLEEP_LOG": str(sleep_log),
+        })
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("model stopped at", r.stderr)
+        self.assertIn("after 5 tries", r.stderr)
+        self.assertIn("run the same command again", r.stderr)
+        delays = [value for value in sleep_log.read_text(encoding="utf-8").split()
+                  if value.isdigit()]
+        self.assertEqual(delays, ["3", "6", "12", "24"])
 
     def test_parallel_chunk_retry_uses_backoff_and_reports_chunk(self):
         sleep_log = self.root / "sleeps.log"
