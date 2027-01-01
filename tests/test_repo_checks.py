@@ -8,12 +8,13 @@ ROOT = helpers.ROOT
 
 
 class RepoChecksTest(unittest.TestCase):
-    def test_ci_runs_linux_and_windows_and_all_checks(self):
+    def test_ci_runs_linux_and_windows_with_local_check_command(self):
         text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for needle in ("ubuntu-latest", "windows-latest", "bash -n rtx-3060/*.sh",
-                       "python presets.py --validate", "python table.py --check",
-                       "python -m unittest discover -s tests"):
+        for needle in ("ubuntu-latest", "windows-latest", "python check.py"):
             self.assertIn(needle, text)
+        for command in ("python -m py_compile", "python presets.py --validate",
+                        "python table.py --check", "python -m unittest discover"):
+            self.assertNotIn(command, text)
 
     def test_check_command_matches_ci_and_fast_mode_skips_slow_modules(self):
         full = check.unittest_command(False)
@@ -24,6 +25,9 @@ class RepoChecksTest(unittest.TestCase):
         self.assertNotIn("tests.test_download", fast)
         labels = [label for label, cmd in check.check_commands(True)]
         self.assertIn("Unit tests (fast)", labels)
+        full_labels = [label for label, cmd in check.check_commands(False)]
+        self.assertEqual(full_labels, ["Python compile", "Bash syntax", "Preset validation",
+                                       "Table check", "Unit tests"])
 
 
 if __name__ == "__main__":
