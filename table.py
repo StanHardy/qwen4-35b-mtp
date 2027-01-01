@@ -39,13 +39,13 @@ def load(path):
     if missing:
         raise ValueError(f"missing {', '.join(missing)}")
     for key in ("baseline", "mtp", "acceptance"):
-        if not re.fullmatch(r"\d+\.\d+", row[key]):
+        if not re.fullmatch(r"[0-9]+\.[0-9]+", row[key]):
             raise ValueError(f"{key} should be a plain number like 62.9, not {row[key]!r}")
     for key in ("baseline", "mtp"):
         if float(row[key]) <= 0:
             raise ValueError(f"{key} should be greater than 0, not {row[key]!r}")
-    if not row["n-max"].isdigit():
-        raise ValueError(f"n-max should be a whole number, not {row['n-max']!r}")
+    if not re.fullmatch(r"[1-9][0-9]*", row["n-max"]) or not 1 <= int(row["n-max"]) <= 64:
+        raise ValueError(f"n-max should be a whole number from 1 to 64, not {row['n-max']!r}")
     if not 0 < float(row["acceptance"]) <= 1:
         raise ValueError(f"acceptance goes from 0 to 1, not {row['acceptance']}")
     if any("|" in v for v in row.values()):
@@ -103,10 +103,20 @@ def preset_table(presets):
     return "\n".join(out)
 
 
+PROSE_WORDS = {
+    "a", "an", "the", "this", "that", "these", "those", "default", "shared", "selected",
+    "same", "rejects", "custom", "first", "next", "other", "another", "any", "each",
+    "your", "chosen", "given", "matching", "fast", "slow", "numeric", "preset", "one",
+    "two", "all", "both", "new", "old", "active", "current", "valid", "named", "its",
+    "their", "with", "without", "file", "table",
+}
+
+
 def prose_errors(label, text, names):
     """Report preset names or --preset examples in README prose outside the generated table."""
     errors = []
     active = set(names)
+    lower_active = {name.lower() for name in names}
     for name in names:
         patterns = (
             (rf"`{re.escape(name)}`", f"mentions preset `{name}`"),
@@ -120,6 +130,18 @@ def prose_errors(label, text, names):
     stale = set(re.findall(r"`([0-9]+[km])`", text))
     stale.update(re.findall(r"(?<![A-Za-z0-9_.-])([0-9]+[km])\s+preset\b", text))
     stale.update(re.findall(r"--preset\s+([0-9]+[km])(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", text))
+    for token in re.findall(r"--preset\s+([A-Za-z0-9][A-Za-z0-9_.-]*)", text):
+        if token in ("PRESET", "NAME") or token in active or token.lower() in lower_active:
+            continue
+        stale.add(token)
+    for token in re.findall(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]*)\s+preset\b", text):
+        if token in ("PRESET", "NAME") or token in PROSE_WORDS:
+            continue
+        if token in active or token.lower() in lower_active:
+            continue
+        if token.endswith(("-window",)) or re.fullmatch(r"[0-9]+[KM]", token):
+            continue
+        stale.add(token)
     for name in sorted(stale - active):
         errors.append(f"{label}: prose mentions stale preset `{name}` outside the generated preset table; "
                       "link to the table or use PRESET")
@@ -131,6 +153,9 @@ def read_readme():
         sys.exit("README.md not found")
     try:
         return README.read_text(encoding="utf-8")
+    except UnicodeError as e:
+        print(f"table.py: README.md: invalid UTF-8: {e}", file=sys.stderr)
+        sys.exit(1)
     except OSError as e:
         sys.exit(f"table.py: can't read README.md: {e}")
 
@@ -158,8 +183,24 @@ def read_rtx_readme(path):
         sys.exit("rtx-3060/README.md not found")
     try:
         return path.read_text(encoding="utf-8")
+    except UnicodeError as e:
+        print(f"table.py: rtx-3060/README.md: invalid UTF-8: {e}", file=sys.stderr)
+        sys.exit(1)
     except OSError as e:
         sys.exit(f"rtx-3060/README.md: can't read: {e}")
+
+
+def read_contributing():
+    path = ROOT / "CONTRIBUTING.md"
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeError as e:
+        print(f"table.py: CONTRIBUTING.md: invalid UTF-8: {e}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as e:
+        sys.exit(f"table.py: can't read CONTRIBUTING.md: {e}")
 
 
 def stage_file(path, text, error_label):
@@ -173,6 +214,8 @@ def stage_file(path, text, error_label):
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as fh:
             tmp = fh.name
             fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
         if mode is not None:
             try:
                 os.chmod(tmp, mode)
@@ -224,7 +267,7 @@ def write_files(updates):
                     os.replace(backup, old_path)
                     backup = None
                 except (OSError, SystemExit):
-                    pass
+                    print(f"table.py: rollback failed for {old_path}", file=sys.stderr)
                 finally:
                     if backup is not None:
                         discard_file(backup)
@@ -234,12 +277,20 @@ def write_files(updates):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
     if argv not in ([], ["--check"]):
-        sys.exit(__doc__)
+        bad_arg = next((a for a in argv if a not in ("--check", "-h", "--help")), argv[-1])
+        print(f"table.py: unknown argument {bad_arg} (see --help)", file=sys.stderr)
+        sys.exit(2)
     rows, bad = [], 0
     for path in sorted((ROOT / "cards").glob("*.md")):
         try:
             rows.append(load(path))
+        except UnicodeError as e:
+            print(f"cards/{path.name}: invalid UTF-8: {e}", file=sys.stderr)
+            bad += 1
         except (ValueError, OSError) as e:
             print(f"cards/{path.name}: {e}", file=sys.stderr)
             bad += 1
@@ -262,6 +313,9 @@ def main(argv=None):
             sys.exit("rtx-3060/README.md: preset table is out of date, run python3 table.py")
         prose = prose_errors("README.md", before + after, [p["name"] for p in preset_rows])
         prose += prose_errors("rtx-3060/README.md", pbefore + pafter, [p["name"] for p in preset_rows])
+        contributing = read_contributing()
+        if contributing is not None:
+            prose += prose_errors("CONTRIBUTING.md", contributing, [p["name"] for p in preset_rows])
         if prose:
             for problem in prose:
                 print(problem, file=sys.stderr)

@@ -3,6 +3,8 @@ import io
 import os
 import re
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -196,6 +198,111 @@ class TableTest(unittest.TestCase):
             "| Test GPU | 60.0 | 90.0 | 1.50x | 4 | 0.75 | @tester |"))
         self.assertIn("\\* Test GPU: A test note.", text)
         self.assertNotIn("patched llama.cpp", text)
+
+    def test_card_rejects_non_ascii_and_bad_nmax(self):
+        cases = (
+            ("n-max: 4", "n-max: 0", "n-max"),
+            ("n-max: 4", "n-max: 65", "n-max"),
+            ("n-max: 4", "n-max: 04", "n-max"),
+            ("n-max: 4", "n-max: ١٢", "n-max"),
+            ("baseline: 60.0", "baseline: ١٢.٣", "baseline"),
+        )
+        for old, new, field in cases:
+            with self.subTest(value=new):
+                self.write_card(CARD.replace(old, new))
+                code, _, err = self.call_main(["--check"])
+                self.assertEqual(code, 1)
+                self.assertIn("cards/test.md", err)
+                self.assertIn(field, err)
+                self.assertNotIn("Traceback", err)
+
+    def test_help_and_unknown_arguments(self):
+        code, out, err = self.call_main(["--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("Usage:", out)
+        self.assertEqual(err, "")
+        for bad in ("--no-such-option", "extra"):
+            code, _, err = self.call_main([bad])
+            self.assertEqual(code, 2)
+            self.assertIn("table.py: unknown argument", err)
+            self.assertIn(bad, err)
+
+    def test_bad_utf8_and_stale_custom_prose(self):
+        self.write_synced_readme()
+        self.readme.write_bytes(b"# Test\n\xff\n")
+        code, _, err = self.call_main(["--check"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("README.md", err)
+        self.assertNotIn("Traceback", err)
+
+        self.write_synced_readme()
+        (self.root / "cards" / "test.md").write_bytes(b"---\ncard: \xff\n---\nnote\n")
+        code, _, err = self.call_main(["--check"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("cards/test.md", err)
+        self.assertNotIn("Traceback", err)
+
+        self.write_synced_readme()
+        self.readme.write_text(self.readme.read_text(encoding="utf-8") + "\nRun --preset stale.\n",
+                              encoding="utf-8")
+        code, _, err = self.call_main(["--check"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("stale", err)
+
+        self.write_synced_readme()
+        self.rtx_readme.write_text(self.rtx_readme.read_text(encoding="utf-8") + "\nThe stale preset is best.\n",
+                               encoding="utf-8")
+        code, _, err = self.call_main(["--check"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("stale", err)
+
+        self.write_synced_readme()
+        contributing = self.root / "CONTRIBUTING.md"
+        contributing.write_text("Run ./rtx-3060/serve.sh --preset PRESET\n", encoding="utf-8")
+        code, _, err = self.call_main(["--check"])
+        self.assertEqual(code, 0, err)
+        contributing.write_text("Run ./rtx-3060/serve.sh --preset stale\n", encoding="utf-8")
+        code, _, err = self.call_main(["--check"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("CONTRIBUTING.md", err)
+        self.assertIn("stale", err)
+
+    def test_check_real_repository_tables(self):
+        r = subprocess.run([sys.executable, str(ROOT / "table.py"), "--check"], cwd=str(ROOT),
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 card, all good", r.stdout)
+
+    def test_rollback_failure_is_reported_with_original_error(self):
+        self.write_synced_readme()
+        self.readme.write_text(self.readme.read_text(encoding="utf-8").replace("| 60.0 |", "| 61.0 |"),
+                               encoding="utf-8")
+        self.change_default_cache()
+        real = os.replace
+        calls = []
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) >= 2:
+                raise OSError("replace failed")
+            return real(src, dst)
+        with mock.patch.object(table.os, "replace", side_effect=flaky):
+            code, _, err = self.call_main([])
+        self.assertNotEqual(code, 0)
+        self.assertIn("rtx-3060/README.md: can't write: replace failed", str(code))
+        self.assertIn(f"table.py: rollback failed for {self.readme}", err)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()),
+                         ["README.md", "cards", "rtx-3060"])
+
+    def test_stage_file_fsyncs_before_cleanup(self):
+        target = self.root / "target.txt"
+        target.write_text("old\n", encoding="utf-8")
+        with mock.patch.object(table.os, "fsync") as fsync:
+            tmp = table.stage_file(target, "new\n", "table.py: can't write")
+        try:
+            self.assertEqual(fsync.call_count, 1)
+            self.assertEqual(Path(tmp).read_text(encoding="utf-8"), "new\n")
+        finally:
+            os.unlink(tmp)
 
     def test_preset_table_rows(self):
         data = presets.load_presets(self.presets_file)
