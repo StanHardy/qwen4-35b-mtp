@@ -10,9 +10,10 @@ from pathlib import Path
 from unittest import mock
 
 import presets
+from tests import helpers
 
 ROOT = Path(__file__).resolve().parent.parent
-BASH = shutil.which("bash") or "bash"
+BASH = helpers.BASH
 PRESETS_PY = ROOT / "presets.py"
 
 
@@ -31,14 +32,7 @@ def run_presets_cli(*args, env=None):
 
 
 def make_serve_tree(tmp, text):
-    rtx = Path(tmp) / "rtx-3060"
-    rtx.mkdir()
-    shutil.copy(ROOT / "rtx-3060" / "serve.sh", rtx / "serve.sh")
-    shutil.copy(ROOT / "rtx-3060" / "card.conf", rtx / "card.conf")
-    shutil.copy(ROOT / "rtx-3060" / "moe-cache.sh", rtx / "moe-cache.sh")
-    shutil.copy(ROOT / "rtx-3060" / "lib.sh", rtx / "lib.sh")
-    shutil.copy(ROOT / "rtx-3060" / "env.sh", rtx / "env.sh")
-    shutil.copy(ROOT / "rtx-3060" / "draft_vocab.txt", rtx / "draft_vocab.txt")
+    rtx = helpers.copy_rtx_tree(tmp) / "rtx-3060"
     (rtx / "presets.conf").write_text(text, encoding="utf-8")
     return rtx
 

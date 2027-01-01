@@ -1,7 +1,7 @@
 import json
 import os
+import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -14,7 +14,8 @@ from tests import helpers
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVE = ROOT / "rtx-3060" / "serve.sh"
-BASH = shutil.which("bash") or "bash"
+BASH = helpers.BASH
+STUB_PYTHON = shlex.quote(Path(sys.executable).as_posix())
 SHARED_PRESETS = helpers.SHARED_PRESETS
 DEFAULT_PRESET = helpers.DEFAULT_PRESET
 FAST_PRESET = helpers.FAST_PRESET
@@ -45,15 +46,15 @@ case "${STUB_MODE:-oom}" in
     echo boom >&2 ;;
   hang)
     echo 'loading model test'
-    exec python -c 'import time; time.sleep(3)' ;;
+    exec __PY__ -c 'import time; time.sleep(3)' ;;
   serve)
     echo 'loading model test'
-    exec "${STUB_PY:-python}" -c 'import time; time.sleep(1)' ;;
+    exec "${STUB_PY:-__PY__}" -c 'import time; time.sleep(1)' ;;
   ignore-term)
     echo 'loading model test'
     if [ -n "${STUB_CHILD_PID:-}" ]; then echo $$ > "$STUB_CHILD_PID"; fi
     trap '' TERM
-    exec "${STUB_PY:-python}" -c 'import time; time.sleep(60)' ;;
+    exec "${STUB_PY:-__PY__}" -c 'import time; time.sleep(60)' ;;
   bsfail)
     has_bs=0
     for a in "$@"; do
@@ -68,7 +69,7 @@ case "${STUB_MODE:-oom}" in
     echo 'ggml_cuda: OutOfDeviceMemory' >&2 ;;
 esac
 exit 1
-"""
+""".replace("__PY__", STUB_PYTHON)
 
 NVIDIA_SMI_STUB = """#!/bin/sh
 echo "NVIDIA GeForce RTX 3060, 12288, ${STUB_FREE:-%d}"
@@ -76,10 +77,10 @@ echo "NVIDIA GeForce RTX 3060, 12288, ${STUB_FREE:-%d}"
 
 SLEEP_STUB = """#!/bin/sh
 if [ "${STUB_REAL_SLEEP:-0}" = 1 ]; then
-  exec python -c 'import sys, time; time.sleep(float(sys.argv[1]))' "${1:-1}"
+  exec __PY__ -c 'import sys, time; time.sleep(float(sys.argv[1]))' "${1:-1}"
 fi
 exit 0
-"""
+""".replace("__PY__", STUB_PYTHON)
 
 CURL_STUB = """#!/bin/sh
 if [ "${STUB_CURL:-}" = ok ]; then
@@ -92,10 +93,7 @@ exit 1
 """
 
 
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+free_port = helpers.free_port
 
 
 class ServeTest(unittest.TestCase):
@@ -114,11 +112,7 @@ class ServeTest(unittest.TestCase):
         self.write_stub("curl", CURL_STUB)
 
     def write_stub(self, name, text):
-        path = self.bin / name
-        path.write_bytes(text.encode("utf-8"))
-        os.chmod(path, 0o755)
-        subprocess.run([BASH, "-c", 'chmod +x "$1" 2>/dev/null || true', "chmod",
-                        path.as_posix()], capture_output=True, text=True, timeout=15)
+        return helpers.write_stub(self.bin, name, text)
 
     def run_serve(self, *args, env=None):
         return self.run_serve_script(SERVE, *args, env=env)
@@ -136,14 +130,7 @@ class ServeTest(unittest.TestCase):
                               text=True, timeout=60, env=e, cwd=str(ROOT))
 
     def make_custom_serve(self, presets_text):
-        rtx = self.tmp / "custom" / "rtx-3060"
-        rtx.mkdir(parents=True, exist_ok=True)
-        shutil.copy(SERVE, rtx / "serve.sh")
-        shutil.copy(ROOT / "rtx-3060" / "card.conf", rtx / "card.conf")
-        shutil.copy(ROOT / "rtx-3060" / "moe-cache.sh", rtx / "moe-cache.sh")
-        shutil.copy(ROOT / "rtx-3060" / "lib.sh", rtx / "lib.sh")
-        shutil.copy(ROOT / "rtx-3060" / "env.sh", rtx / "env.sh")
-        shutil.copy(ROOT / "rtx-3060" / "draft_vocab.txt", rtx / "draft_vocab.txt")
+        rtx = helpers.copy_rtx_tree(self.tmp / "custom") / "rtx-3060"
         (rtx / "presets.conf").write_text(presets_text, encoding="utf-8")
         return rtx / "serve.sh"
 

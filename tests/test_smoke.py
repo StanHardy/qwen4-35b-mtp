@@ -127,17 +127,18 @@ print(json.dumps({
 '''
 
 
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+free_port = helpers.free_port
 
 
 def pid_alive(pid):
     if os.name == "nt":
         r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
                            capture_output=True, text=True, timeout=15)
-        return str(pid) in r.stdout
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) == int(pid):
+                return True
+        return False
     try:
         os.kill(pid, 0)
     except OSError:

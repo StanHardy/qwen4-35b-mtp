@@ -13,7 +13,7 @@ from tests import helpers
 
 DOCTOR = Path("rtx-3060/doctor.sh").resolve()
 LIMITS = helpers.CARD_LIMITS
-BASH = shutil.which("bash")
+BASH = helpers.BASH
 REAL_PYTHON = shlex.quote(Path(sys.executable).as_posix())
 
 GOOD_STUBS = {
@@ -48,9 +48,7 @@ class DoctorTest(unittest.TestCase):
         for name, text in stubs.items():
             if name in omit:
                 continue
-            path = self.bin / name
-            path.write_text(text)
-            os.chmod(path, stat.S_IRWXU)
+            helpers.write_stub(self.bin, name, text)
 
     def run_doctor(self, *args, env=None, system_path=True):
         e = dict(os.environ)

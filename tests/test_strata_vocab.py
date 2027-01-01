@@ -8,8 +8,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests import helpers
+
 SCRIPT = Path("rtx-3060/strata_vocab.py").resolve()
-SHA = "9dbc21f91b07a11a20d0475bbfea98f2c9362d6ea1c51e6e85154f10eb200634"
 
 
 class StrataVocabTest(unittest.TestCase):
@@ -109,4 +110,4 @@ class StrataVocabTest(unittest.TestCase):
         r = self.run_script(SCRIPT, str(out))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("32768 token ids", r.stdout)
-        self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), SHA)
+        self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), helpers.VOCAB_SHA256)

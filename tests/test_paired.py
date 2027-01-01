@@ -16,7 +16,7 @@ import table
 from tests import helpers
 
 ROOT = Path(__file__).resolve().parent.parent
-BASH = shutil.which("bash") or "bash"
+BASH = helpers.BASH
 SHARED_PRESETS = helpers.SHARED_PRESETS
 PRESET_NAMES = helpers.PRESET_NAMES
 DEFAULT_PRESET = helpers.DEFAULT_PRESET

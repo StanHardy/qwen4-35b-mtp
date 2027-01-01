@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SHA = "9dbc21f91b07a11a20d0475bbfea98f2c9362d6ea1c51e6e85154f10eb200634"
+from tests import helpers
 
 
 class VocabTest(unittest.TestCase):
@@ -25,4 +25,4 @@ class VocabTest(unittest.TestCase):
             r = subprocess.run([sys.executable, "rtx-3060/strata_vocab.py", str(out)],
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), SHA)
+            self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), helpers.VOCAB_SHA256)

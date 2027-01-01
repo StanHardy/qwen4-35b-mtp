@@ -4,13 +4,17 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
+from tests import helpers
+
 SRC = Path("rtx-3060/download.sh").resolve()
-BASH = shutil.which("bash")
+BASH = helpers.BASH
+PYTHON = shlex.quote(Path(sys.executable).as_posix())
 MODEL_REL = Path("qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
 TABLE_REL = Path("qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf")
 OTHER_REL = Path("qwen4-uncensored/Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-IQ4_XS-00002-of-00002.gguf")
@@ -76,7 +80,7 @@ if [ -n "$range" ]; then
   if [ "${CURL_WAIT:-0}" = 1 ]; then
     echo "$$" >> "$CURL_PIDS"
     touch "$CURL_READY"
-    exec python3 -c 'import time; time.sleep(60)'
+    exec __PY__ -c 'import time; time.sleep(60)'
   fi
   if [ "${RANGE_FAIL:-0}" = 1 ]; then exit 1; fi
   if [ "${RANGE_IGNORED:-0}" = 1 ] || [ "${RANGE_IGNORED_AFTER_PROBE:-0}" = 1 ]; then
@@ -105,7 +109,7 @@ else
 fi
 """)
         self.stub("sleep", "#!/bin/sh\nexit 0\n")
-        real_ln = shlex.quote(shutil.which("ln"))
+        real_ln = shlex.quote(shutil.which("ln") or "ln")
         self.stub("ln", f"""#!/bin/sh
 if [ "${{LN_FAIL:-0}}" = 1 ]; then
   echo "$*" >> "$LN_LOG"
@@ -115,9 +119,7 @@ exec {real_ln} "$@"
 """)
 
     def stub(self, name, text):
-        path = self.bin / name
-        path.write_text(text)
-        os.chmod(path, 0o755)
+        return helpers.write_stub(self.bin, name, text.replace("__PY__", PYTHON))
 
     def set_valid_sha(self):
         text = self.script.read_text(encoding="utf-8")
@@ -184,6 +186,7 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertFalse((self.root / MODEL_REL).exists())
         self.assertFalse(list(self.root.rglob("*.part.[0-9]*")))
 
+    @unittest.skipIf(os.name == "nt" and not shutil.which("ln"), "needs ln")
     def test_shared_table_is_hardlink(self):
         other = self.root / OTHER_REL
         other.parent.mkdir(parents=True)
@@ -194,6 +197,7 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertTrue(os.path.samefile(self.root / TABLE_REL, other))
         self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 4)
 
+    @unittest.skipIf(os.name == "nt" and not shutil.which("ln"), "needs ln")
     def test_hardlink_failure_never_symlinks(self):
         other = self.root / OTHER_REL
         other.parent.mkdir(parents=True)
@@ -344,6 +348,7 @@ printf '%s  %s\\n' '{zeros}' "$1"
         self.assertIn("--progress-interval", r.stderr)
         self.assertFalse((self.root / "curl.log").exists())
 
+    @unittest.skipIf(os.name == "nt" and not shutil.which("ln"), "needs ln")
     def test_hardlink_race_does_not_delete_concurrent_destination(self):
         other = self.root / OTHER_REL
         other.parent.mkdir(parents=True)

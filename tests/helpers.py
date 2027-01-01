@@ -43,7 +43,7 @@ def free_port():
 def write_stub(directory, name, text):
     path = Path(directory) / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
     os.chmod(path, 0o755)
     return path
 

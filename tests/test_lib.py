@@ -9,7 +9,7 @@ from unittest import mock
 from tests import helpers
 
 ROOT = Path(__file__).resolve().parent.parent
-BASH = shutil.which("bash") or "bash"
+BASH = helpers.BASH
 
 
 class LibTest(unittest.TestCase):
@@ -70,3 +70,20 @@ class LibTest(unittest.TestCase):
             self.assertIn("REF_FREE_MIB", helpers.CARD_LIMITS)
         tree = helpers.copy_rtx_tree(self.tmp / "tree")
         self.assertTrue((tree / "rtx-3060" / "lib.sh").is_file())
+
+    def test_shared_helpers_ignore_environment_presets(self):
+        with mock.patch.dict(os.environ, {"QWEN4_PRESETS_FILE": "/does/not/exist"}):
+            self.assertEqual(helpers.SHARED_PRESETS[0]["name"], helpers.DEFAULT_PRESET["name"])
+            self.assertIn("REF_FREE_MIB", helpers.CARD_LIMITS)
+
+    def test_copy_rtx_tree_includes_shared_lib(self):
+        tree = helpers.copy_rtx_tree(self.tmp)
+        self.assertTrue((tree / "rtx-3060" / "lib.sh").is_file())
+        self.assertTrue((tree / "rtx-3060" / "serve.sh").is_file())
+
+    def test_free_port_and_write_stub(self):
+        port = helpers.free_port()
+        self.assertGreater(port, 0)
+        stub = helpers.write_stub(self.bin, "stub", "#!/bin/sh\necho ok\n")
+        self.assertTrue(stub.is_file())
+        self.assertEqual(stub.read_bytes(), b"#!/bin/sh\necho ok\n")

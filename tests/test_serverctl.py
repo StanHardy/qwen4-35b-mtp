@@ -13,15 +13,11 @@ from pathlib import Path
 from unittest import mock
 
 import serverctl
+from tests import helpers
 
 ROOT = Path(__file__).resolve().parent.parent
-BASH = shutil.which("bash") or "bash"
-
-
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+BASH = helpers.BASH
+free_port = helpers.free_port
 
 
 def bash_path(path):
