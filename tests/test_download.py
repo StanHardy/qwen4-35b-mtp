@@ -105,8 +105,7 @@ if [ -n "$range" ]; then
   fi
   start=${range%-*}
   end=${range#*-}
-  n=$((end - start + 1))
-  printf '%s' "${pattern:$start:$n}"
+  printf '%s' "$pattern" | awk -v s="$start" -v e="$end" '{ printf "%s", substr($0, s + 1, e - s + 1) }'
   exit 0
 fi
 exit 0
