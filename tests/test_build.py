@@ -234,7 +234,7 @@ exit 0
                            env={"GIT_FIRST_STATUS": "", "GIT_SECOND_STATUS": ""})
         self.assertEqual(r.returncode, 0, r.stderr)
         log = self.git_log.read_text(encoding="utf-8")
-        self.assertIn("clone ", log)
+        self.assertIn("clone -q --filter=blob:none --branch qwen4-rtx3060 https://github.com/StanHardy/llama.cpp ", log)
         self.assertNotIn(" fetch ", log)
 
     def test_ccache_launchers_when_ccache_exists(self):

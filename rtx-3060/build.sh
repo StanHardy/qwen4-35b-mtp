@@ -6,7 +6,7 @@
 #   ./rtx-3060/build.sh --arch native      CUDA arch: 86 (the default), native, or a list like "86;89"
 #   ./rtx-3060/build.sh --jobs N           parallel compile jobs (default: the number of CPUs)
 #
-# Options: --repo URL (default https://github.com/sudoingX/llama.cpp), --ref BRANCH|COMMIT (default the tested commit)
+# Options: --repo URL (default https://github.com/StanHardy/llama.cpp), --ref BRANCH|COMMIT (default the tested commit)
 # Needs Git Bash, git, CMake 3.18+, MSVC (Visual Studio Build Tools), CUDA 12.4+ (nvcc) and optionally ccache. It prints the path of
 # llama-server at the end, and rtx-3060/serve.sh finds it there on its own.
 set -u -o pipefail
@@ -21,7 +21,7 @@ LIB=$HERE/lib.sh
 # shellcheck source=rtx-3060/lib.sh
 . "$LIB" || die "can't read $LIB"
 PATCH=$HERE/msvc-fixes.patch
-REPO=https://github.com/sudoingX/llama.cpp
+REPO=https://github.com/StanHardy/llama.cpp
 BRANCH=qwen4-rtx3060
 TESTED=8326b562193de2755c46e908ac4809fec089aa58
 REF=''

@@ -4,7 +4,7 @@ Qwen4-35B-A3B at UD-IQ4_XS is 17.4 GB of experts and 3.0 GB of everything else, 
 experts live in system RAM and llama.cpp's MoE cache keeps the ones in use on the card. On Dec 16 and 17 I
 wrote new CUDA kernels and fusions for that setup and tuned the MTP draft side, and on Dec 23 I rebased them
 onto llama.cpp master `b580dc116e` (Dec 22) and measured again on my RTX 3060. The build is
-[sudoingX/llama.cpp, branch `qwen4-rtx3060`](https://github.com/sudoingX/llama.cpp/tree/qwen4-rtx3060), one
+[StanHardy/llama.cpp, branch `qwen4-rtx3060`](https://github.com/StanHardy/llama.cpp/tree/qwen4-rtx3060), one
 commit on that master. [`build.sh`](build.sh) builds it and [`serve.sh`](serve.sh) runs it with the switches
 in [`env.sh`](env.sh) turned on.
 
